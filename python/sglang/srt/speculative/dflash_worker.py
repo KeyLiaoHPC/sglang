@@ -199,18 +199,18 @@ class DFlashWorker:
         fold_selector = selector_rank > 0 and not (
             torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
         )
+        # SM70 DFlash2 keeps the selector eager (top-k / TP gather allocate).
+        # The draft backbone is still CUDA-graphable once dummy prefix length
+        # matches the 8-token block. Do not disable the graph here.
         if (
             selector_rank > 0
             and torch.cuda.is_available()
             and torch.cuda.get_device_capability()[0] < 8
+            and tp_rank == 0
         ):
-            # Bidirectional TARGET_VERIFY on SM70 NaNs under CUDA-graph replay;
-            # the captured dummy uses seq_len=1 (kv_indptr=[0,1]).
-            draft_server_args.disable_cuda_graph = True
-            if tp_rank == 0:
-                logger.info(
-                    "DFLASH2 SM70: draft CUDA graph disabled for bidirectional SWA."
-                )
+            logger.info(
+                "DFLASH2 SM70: draft CUDA graph enabled; selector stays eager."
+            )
         self._draft_cuda_graph_deferred = (
             not draft_server_args.disable_cuda_graph
             and (

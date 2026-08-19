@@ -566,17 +566,14 @@ class FlashAttnV100Backend(AttentionBackend):
         if not forward_mode.is_target_verify():
             return False
         if self.model_runner.is_draft_worker:
-            # Draft TARGET_VERIFY is an 8-token (DFlash2) or 16-token (DFlash1)
-            # block. Triton's SM70 FP8 extend kernel assigns one program per
-            # head and serializes the 2K window (~10 ms/layer). 1Cat's paged
-            # XQA kernel supports this H128 GQA layout. DFlash2 is
-            # bidirectional: smallq seq_lens must be prefix+block, not the
-            # causal prefix+i+1 decode clip. Keep an escape hatch for A/B
-            # testing and fall back cleanly when XQA is unavailable.
+            # XQA is the default for draft TARGET_VERIFY on both DFlash1
+            # (causal 16-token) and DFlash2 (bidirectional 8-token). DFlash2
+            # uses full-block smallq seq_lens. Set SGLANG_V100_DFLASH_DRAFT_XQA=0
+            # to fall back to Triton extend.
             draft_xqa = (
                 os.environ.get(
                     "SGLANG_V100_DFLASH_DRAFT_XQA",
-                    "0" if self._draft_bidirectional_smallq else "1",
+                    "1",
                 )
                 .strip()
                 .lower()
@@ -1106,6 +1103,19 @@ class FlashAttnV100Backend(AttentionBackend):
         )
 
     def get_cuda_graph_seq_len_fill_value(self):
+        # TARGET_VERIFY graphs store prefix lengths in seq_lens. Bidirectional
+        # DFlash2 must capture a dummy prefix at least as long as the 8-token
+        # block, otherwise kv_indptr collapses to [0, 1] and replay NaNs.
+        if self.model_runner.is_draft_worker and self._draft_bidirectional_smallq:
+            block = int(
+                getattr(
+                    self.model_runner.server_args,
+                    "speculative_dflash_block_size",
+                    8,
+                )
+                or 8
+            )
+            return max(block, 8)
         return 1
 
     def get_verify_buffers_to_fill_after_draft(self):

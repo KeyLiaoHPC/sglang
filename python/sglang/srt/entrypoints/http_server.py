@@ -1911,15 +1911,25 @@ def _execute_server_warmup(server_args: ServerArgs):
     model_info = res.json()
 
     # Construct a warmup request (MLX: text warmup for VLM-advertising models; TODO: enable image warmup).
+    spec_algo = (server_args.speculative_algorithm or "").upper()
+    # DFLASH/DSPARK serve text drafts. A VLM image warmup (max_tokens=8) does not
+    # capture the spec decode CUDA graphs, so the first user /generate still pays ~4 s.
+    force_text_warmup = spec_algo in ("DFLASH", "DSPARK")
     is_vlm = bool(model_info.get("has_image_understanding", False)) and not is_mps()
     if model_info["is_generation"]:
-        if is_vlm and not server_args.skip_tokenizer_init:
+        if (
+            is_vlm
+            and not force_text_warmup
+            and not server_args.skip_tokenizer_init
+        ):
             request_name = "/v1/chat/completions"
         else:
             request_name = "/generate"
     else:
         request_name = "/encode"
     max_new_tokens = 8 if model_info["is_generation"] else 1
+    if force_text_warmup:
+        max_new_tokens = max(max_new_tokens, 128)
     json_data = {
         "sampling_params": {
             "temperature": 0,
@@ -1933,6 +1943,7 @@ def _execute_server_warmup(server_args: ServerArgs):
             json_data["input_ids"] = json_data["input_ids"][0]
     elif (
         is_vlm
+        and not force_text_warmup
         and server_args.disaggregation_mode == "null"
         and model_info["is_generation"]
     ):
@@ -1966,6 +1977,15 @@ def _execute_server_warmup(server_args: ServerArgs):
         # TODO Workaround the bug that embedding errors for list of size 1
         if server_args.dp_size == 1:
             json_data["text"] = json_data["text"][0]
+
+    if force_text_warmup and "sampling_params" in json_data:
+        json_data["sampling_params"]["max_new_tokens"] = max_new_tokens
+        json_data["sampling_params"]["ignore_eos"] = True
+        logger.info(
+            "Extending %s warmup to /generate max_new_tokens=%s ignore_eos=True",
+            spec_algo,
+            max_new_tokens,
+        )
 
     # Config debug dumping
     if server_args.debug_tensor_dump_input_file:

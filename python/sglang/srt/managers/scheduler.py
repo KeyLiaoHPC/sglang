@@ -1431,9 +1431,14 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_normal(self):
         """A normal scheduler loop."""
+        wall_log = self.ps.tp_rank == 0 and envs.SGLANG_DFLASH_SCHED_WALL_LOG.get()
+        wall_decode_ct = 0
+        wall_sum = [0.0] * 5  # recv, get, run, process, loop
         while True:
+            t_loop0 = time.perf_counter()
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
+            t_recv = time.perf_counter()
             self.process_input_requests(recv_reqs)
             if self._engine_paused:
                 continue
@@ -1441,17 +1446,45 @@ class Scheduler(
             # Get the next batch to run
             batch = self.get_next_batch_to_run()
             self.cur_batch = batch
+            t_get = time.perf_counter()
 
             # Launch the current batch
             if batch:
                 result = self.run_batch(batch)
+                t_run = time.perf_counter()
                 self.process_batch_result(batch, result)
+                t_proc = time.perf_counter()
             else:
                 # When the server is idle, do self-check and re-init some states.
                 self.on_idle()
+                t_run = t_proc = time.perf_counter()
 
             # Update last_batch
             self.last_batch = batch
+            if (
+                wall_log
+                and batch is not None
+                and batch.forward_mode.is_decode()
+            ):
+                wall_decode_ct += 1
+                wall_sum[0] += (t_recv - t_loop0) * 1000.0
+                wall_sum[1] += (t_get - t_recv) * 1000.0
+                wall_sum[2] += (t_run - t_get) * 1000.0
+                wall_sum[3] += (t_proc - t_run) * 1000.0
+                wall_sum[4] += (time.perf_counter() - t_loop0) * 1000.0
+                if wall_decode_ct % 8 == 0:
+                    n = 8
+                    logger.info(
+                        "DFLASH sched wall (normal) ms/step n=%d: "
+                        "recv=%.1f get=%.1f run_batch=%.1f process=%.1f loop=%.1f",
+                        wall_decode_ct,
+                        wall_sum[0] / n,
+                        wall_sum[1] / n,
+                        wall_sum[2] / n,
+                        wall_sum[3] / n,
+                        wall_sum[4] / n,
+                    )
+                    wall_sum = [0.0] * 5
             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
                 self.invariant_checker.self_check_during_busy()
 
@@ -1462,54 +1495,136 @@ class Scheduler(
             Tuple[ScheduleBatch, Union[GenerationBatchResult, EmbeddingBatchResult]]
         ] = deque()
 
+        wall_log = self.ps.tp_rank == 0 and envs.SGLANG_DFLASH_SCHED_WALL_LOG.get()
+        wall_decode_ct = 0
+        wall_sum = [0.0] * 8  # recv, input, war, get, run, copy, process, sample
+        wall_loop = 0.0
+        wall_disable_n = 0
+        wall_early_pop_n = 0
+        wall_grammar_n = 0
+
         def pop_and_process():
             # Process the results of the last batch
             tmp_batch, tmp_result = self.result_queue.popleft()
             self.process_batch_result(tmp_batch, tmp_result)
 
         while True:
+            t_loop0 = time.perf_counter()
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
+            t_recv = time.perf_counter()
             self.process_input_requests(recv_reqs)
             if self._engine_paused:
                 continue
+            t_input = time.perf_counter()
 
             # WAR barrier: this iter's schedule writes to shared GPU buffers wait for prev forward's reads.
             if self._war_barrier_enabled:
                 self.schedule_stream.wait_stream(self.forward_stream)
+            t_war = time.perf_counter()
 
             # Get the next batch to run
             batch = self.get_next_batch_to_run()
             self.cur_batch = batch
             disable_overlap_for_batch = self.is_disable_overlap_for_batch(batch)
+            t_get = time.perf_counter()
 
             # If we do not need to overlap the current batch with the last batch,
             # we can process the last batch immediately.
+            process_s = 0.0
+            early_pop = False
             if disable_overlap_for_batch:
+                early_pop = True
+                t_p0 = time.perf_counter()
                 pop_and_process()
+                process_s += time.perf_counter() - t_p0
 
             # Launch the current batch
+            copy_s = 0.0
+            t_run0 = time.perf_counter()
             if batch:
                 batch_result = self.run_batch(batch)
-                self.result_queue.append((batch.copy(), batch_result))
+                t_run1 = time.perf_counter()
+                copied = batch.copy()
+                t_copy = time.perf_counter()
+                copy_s = t_copy - t_run1
+                self.result_queue.append((copied, batch_result))
             else:
                 batch_result = None
+                t_run1 = time.perf_counter()
+            run_s = t_run1 - t_run0
 
             # Process the last batch
             if self.last_batch:
                 if not disable_overlap_for_batch:
+                    t_p0 = time.perf_counter()
                     pop_and_process()
+                    process_s += time.perf_counter() - t_p0
             elif batch is None:
                 # When the server is idle, do self-check and re-init some states
                 self.on_idle()
 
             # Run sample of the current batch
             # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
+            t_sample0 = time.perf_counter()
             if self.is_generation:
                 self.launch_batch_sample_if_needed(batch_result)
+            t_sample1 = time.perf_counter()
 
             # Update last_batch
             self.last_batch = batch
+
+            if (
+                wall_log
+                and batch is not None
+                and batch.forward_mode.is_decode()
+            ):
+                wall_decode_ct += 1
+                wall_sum[0] += (t_recv - t_loop0) * 1000.0
+                wall_sum[1] += (t_input - t_recv) * 1000.0
+                wall_sum[2] += (t_war - t_input) * 1000.0
+                wall_sum[3] += (t_get - t_war) * 1000.0
+                wall_sum[4] += run_s * 1000.0
+                wall_sum[5] += copy_s * 1000.0
+                wall_sum[6] += process_s * 1000.0
+                wall_sum[7] += (t_sample1 - t_sample0) * 1000.0
+                wall_loop += (time.perf_counter() - t_loop0) * 1000.0
+                if disable_overlap_for_batch:
+                    wall_disable_n += 1
+                if early_pop:
+                    wall_early_pop_n += 1
+                if batch.has_grammar:
+                    wall_grammar_n += 1
+                if wall_decode_ct % 8 == 0:
+                    n = 8
+                    logger.info(
+                        "DFLASH sched wall ms/step n=%d: "
+                        "recv=%.1f input=%.1f war=%.1f get=%.1f "
+                        "run_batch=%.1f copy=%.1f process=%.1f sample=%.1f "
+                        "loop=%.1f disable_overlap=%d/%d early_pop=%d/%d "
+                        "grammar=%d/%d",
+                        wall_decode_ct,
+                        wall_sum[0] / n,
+                        wall_sum[1] / n,
+                        wall_sum[2] / n,
+                        wall_sum[3] / n,
+                        wall_sum[4] / n,
+                        wall_sum[5] / n,
+                        wall_sum[6] / n,
+                        wall_sum[7] / n,
+                        wall_loop / n,
+                        wall_disable_n,
+                        n,
+                        wall_early_pop_n,
+                        n,
+                        wall_grammar_n,
+                        n,
+                    )
+                    wall_sum = [0.0] * 8
+                    wall_loop = 0.0
+                    wall_disable_n = 0
+                    wall_early_pop_n = 0
+                    wall_grammar_n = 0
 
             if envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.get():
                 self.invariant_checker.self_check_during_busy()
