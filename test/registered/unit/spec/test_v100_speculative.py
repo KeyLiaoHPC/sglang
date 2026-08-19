@@ -823,6 +823,43 @@ def test_v100_smallq_seq_lens_bidirectional_exposes_full_block():
     assert got.tolist() == [12] * 8 + [18] * 8
 
 
+@pytest.mark.parametrize(
+    (
+        "is_draft_worker",
+        "bidirectional",
+        "num_draft_tokens",
+        "dflash_block_size",
+        "expected",
+    ),
+    [
+        (True, True, 16, None, 16),
+        (True, True, None, None, 8),
+        (True, True, None, 16, 16),
+        (True, True, 4, None, 8),
+        (True, False, 16, None, 1),
+        (False, True, 16, None, 1),
+    ],
+)
+def test_v100_cuda_graph_fill_uses_resolved_draft_width(
+    is_draft_worker,
+    bidirectional,
+    num_draft_tokens,
+    dflash_block_size,
+    expected,
+):
+    backend = FlashAttnV100Backend.__new__(FlashAttnV100Backend)
+    backend.model_runner = SimpleNamespace(
+        is_draft_worker=is_draft_worker,
+        server_args=SimpleNamespace(
+            speculative_num_draft_tokens=num_draft_tokens,
+            speculative_dflash_block_size=dflash_block_size,
+        ),
+    )
+    backend._draft_bidirectional_smallq = bidirectional
+
+    assert backend.get_cuda_graph_seq_len_fill_value() == expected
+
+
 def test_v100_draft_non_causal_flag_reads_hf_config():
     assert _hf_draft_is_non_causal(SimpleNamespace(is_draft_worker=False)) is False
     assert (

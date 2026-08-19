@@ -1104,18 +1104,18 @@ class FlashAttnV100Backend(AttentionBackend):
 
     def get_cuda_graph_seq_len_fill_value(self):
         # TARGET_VERIFY graphs store prefix lengths in seq_lens. Bidirectional
-        # DFlash2 must capture a dummy prefix at least as long as the 8-token
-        # block, otherwise kv_indptr collapses to [0, 1] and replay NaNs.
+        # DFlash2 must capture a dummy prefix at least as long as the resolved
+        # draft width, otherwise kv_indptr collapses to [0, 1] and replay NaNs.
+        # Prefer speculative_num_draft_tokens: --speculative-dflash-block-size
+        # is only an alias and stays None when the draft-token flag is set.
         if self.model_runner.is_draft_worker and self._draft_bidirectional_smallq:
-            block = int(
-                getattr(
-                    self.model_runner.server_args,
-                    "speculative_dflash_block_size",
-                    8,
-                )
+            server_args = self.model_runner.server_args
+            width = int(
+                getattr(server_args, "speculative_num_draft_tokens", None)
+                or getattr(server_args, "speculative_dflash_block_size", None)
                 or 8
             )
-            return max(block, 8)
+            return max(width, 8)
         return 1
 
     def get_verify_buffers_to_fill_after_draft(self):

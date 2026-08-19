@@ -201,7 +201,7 @@ class DFlashWorker:
         )
         # SM70 DFlash2 keeps the selector eager (top-k / TP gather allocate).
         # The draft backbone is still CUDA-graphable once dummy prefix length
-        # matches the 8-token block. Do not disable the graph here.
+        # matches the resolved draft width. Do not disable the graph here.
         if (
             selector_rank > 0
             and torch.cuda.is_available()
