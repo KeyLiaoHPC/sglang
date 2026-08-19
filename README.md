@@ -42,7 +42,7 @@ exec sglang serve \
   --cuda-graph-bs 1 2 4 \
   --enable-multimodal \
   --enable-nccl-nvls \
-  --served-model-name "vol02/Qwen3.8-27B-s2" \
+  --served-model-name "Qwen3.8-27B" \
   --chat-template /i/suggest/using/froggeric/chat_template_froggeric_v22.jinja \
   --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
   --speculative-algorithm DFLASH \
