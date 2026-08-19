@@ -1,6 +1,64 @@
+**Notes on 2026-08-19 by KeyLiaoHPC**
+
+Forked from haohervchb/sglang-V100. Implementing DFlash2 for Qwen3.8-27B, taking Z-Lab's Qwen3.8-27B-DFlash as the draft model. More optimization and verifications are on progress.
+
+With BF16 weights and 4xV100 SXM3 on DGX-2 and HPCX-2.25.1/CUDA-12.8, ~3000t/s prefill and 50~100t/s (avg. 70t/s) generation at ~40K total tokens. 
+
+Please change the content according to your own environment before testing, and take it AS-IS. See original README for installation and more info.
+
+```bash
+export CUDA_HOME=/path/to/cuda
+source /path/to/hpcx/init/script
+source /path/to/sglang-V100/bin/activate
+export CUDA_VISIBLE_DEVICES="0,1,2,3"
+
+export NCCL_P2P_LEVEL=NVL
+export SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage
+export SGLANG_MAMBA_CONV_DTYPE=float16
+export SGLANG_MAMBA_SSM_DTYPE=float16
+export SGLANG_ENABLE_SPEC_V2=1
+export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
+export FLASHINFER_DISABLE_VERSION_CHECK=1
+
+set -Eeuo pipefail
+
+exec sglang serve \
+  --model /path/to/Qwen3.8-27B \
+  --speculative-draft-model-path /path/to/Qwen3.8-27B-DFlash2 \
+  --trust-remote-code \
+  --mamba-scheduler-strategy extra_buffer \
+  --mamba-full-memory-ratio 0.1 \
+  --dtype float16 \
+  --attention-backend flash_attn_v100 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --mem-fraction-static 0.75 \
+  --context-length 262144 \
+  --max-running-requests 4 \
+  --max-queued-requests 32 \
+  --chunked-prefill-size 4096 \
+  --cuda-graph-max-bs 4 \
+  --cuda-graph-bs 1 2 4 \
+  --enable-multimodal \
+  --enable-nccl-nvls \
+  --served-model-name "vol02/Qwen3.8-27B-s2" \
+  --chat-template /i/suggest/using/froggeric/chat_template_froggeric_v22.jinja \
+  --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+  --speculative-algorithm DFLASH \
+  --speculative-dflash-block-size 8 \
+  --speculative-draft-model-quantization unquant
+
+```
+
+## ===========================================
+Original README.md
+
+
+
 # SGLang for 4x NVIDIA V100 32 GB NVLink
 
-SGLang serving commands for four SM70 V100 GPUs.
+
 
 ## Current V100 performance
 
@@ -13,17 +71,19 @@ H3 reports wall-clock video generation time in the Results column rather than
 LLM token throughput. `—` means the metric does not apply or the supported
 configuration has no comparable retained end-to-end benchmark.
 
-| Model checkpoint | Measured configuration | 1K prefill | 1K decode | 25K prefill | 25K decode | Results |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| `MiniMaxAI/MiniMax-H3` | TP4 W4A16, 960×544, 15 s clip, 10 steps | — | — | — | — | ~500 s/video |
-| `Qwen/Qwen3.8-27B-FP8` | DSpark-7, FP16 KV | 2,749 tok/s | 107.8 tok/s | 3,140 tok/s | 78.3 tok/s | [13-point TP2/TP4 sweep](benchmark/qwen38_27b_fp8_dspark_tp_scaling_20260815/README.md) |
-| `Qwen/Qwen3.6-27B-FP8` | DFlash-16, FP16 KV | 2,774 tok/s | 154.0 tok/s | 3,128 tok/s | 126.2 tok/s | [13-point TP2/TP4 sweep](benchmark/qwen36_27b_fp8_tp_scaling_20260802/README.md) |
-| `Qwen/Qwen3.6-27B` | FP16, DFlash-16 | 3,261 tok/s | 101.2 tok/s | 3,631 tok/s | 86.6 tok/s | [Audited context sweep](benchmark/dflash_v100_20260716/README.md) |
-| `Qwen/Qwen3.6-35B-A3B` | FP16, DFlash-16 | 4,240 tok/s | 150.1 tok/s | 12,258 tok/s | 136.4 tok/s | [35B optimization results](https://github.com/haohervchb/sglang-V100/commit/7b8615f26e) |
-| `QuantTrio/Qwen3.6-35B-A3B-AWQ` | AWQ target/DFlash | — | — | — | — | Supported; comparable run not retained |
-| `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4` | GPTQ-Marlin, DFlash-16 | 3,426 tok/s | 109.2 tok/s | 4,718 tok/s | 81.9 tok/s | [Audited context sweep](benchmark/dflash_v100_20260716/README.md) |
-| `QuantTrio/Qwen3.5-122B-A10B-AWQ` | AWQ-Marlin target only | — | — | — | — | Supported; comparable run not retained |
-| `poolside/Laguna-S-2.1-INT4` | Marlin, DFlash-8 | 3,334 tok/s† | 77.3 tok/s | 4,327 tok/s† | 67.0 tok/s | [Context sweep](benchmark/dflash_v100_20260716/README.md) and [Laguna tuning](https://github.com/haohervchb/sglang-V100/commit/491bb6095a) |
+
+| Model checkpoint                   | Measured configuration                  | 1K prefill   | 1K decode   | 25K prefill  | 25K decode  | Results                                                                                                                                    |
+| ---------------------------------- | --------------------------------------- | ------------ | ----------- | ------------ | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `MiniMaxAI/MiniMax-H3`             | TP4 W4A16, 960×544, 15 s clip, 10 steps | —            | —           | —            | —           | ~500 s/video                                                                                                                               |
+| `Qwen/Qwen3.8-27B-FP8`             | DSpark-7, FP16 KV                       | 2,749 tok/s  | 107.8 tok/s | 3,140 tok/s  | 78.3 tok/s  | [13-point TP2/TP4 sweep](benchmark/qwen38_27b_fp8_dspark_tp_scaling_20260815/README.md)                                                    |
+| `Qwen/Qwen3.6-27B-FP8`             | DFlash-16, FP16 KV                      | 2,774 tok/s  | 154.0 tok/s | 3,128 tok/s  | 126.2 tok/s | [13-point TP2/TP4 sweep](benchmark/qwen36_27b_fp8_tp_scaling_20260802/README.md)                                                           |
+| `Qwen/Qwen3.6-27B`                 | FP16, DFlash-16                         | 3,261 tok/s  | 101.2 tok/s | 3,631 tok/s  | 86.6 tok/s  | [Audited context sweep](benchmark/dflash_v100_20260716/README.md)                                                                          |
+| `Qwen/Qwen3.6-35B-A3B`             | FP16, DFlash-16                         | 4,240 tok/s  | 150.1 tok/s | 12,258 tok/s | 136.4 tok/s | [35B optimization results](https://github.com/haohervchb/sglang-V100/commit/7b8615f26e)                                                    |
+| `QuantTrio/Qwen3.6-35B-A3B-AWQ`    | AWQ target/DFlash                       | —            | —           | —            | —           | Supported; comparable run not retained                                                                                                     |
+| `Qwen/Qwen3.5-122B-A10B-GPTQ-Int4` | GPTQ-Marlin, DFlash-16                  | 3,426 tok/s  | 109.2 tok/s | 4,718 tok/s  | 81.9 tok/s  | [Audited context sweep](benchmark/dflash_v100_20260716/README.md)                                                                          |
+| `QuantTrio/Qwen3.5-122B-A10B-AWQ`  | AWQ-Marlin target only                  | —            | —           | —            | —           | Supported; comparable run not retained                                                                                                     |
+| `poolside/Laguna-S-2.1-INT4`       | Marlin, DFlash-8                        | 3,334 tok/s† | 77.3 tok/s  | 4,327 tok/s† | 67.0 tok/s  | [Context sweep](benchmark/dflash_v100_20260716/README.md) and [Laguna tuning](https://github.com/haohervchb/sglang-V100/commit/491bb6095a) |
+
 
 Target-only and MTP modes are also supported where commands are provided
 below. †Laguna prefill comes from the retained DFlash sweep; its later Marlin
@@ -51,6 +111,8 @@ conda activate sglang-v100
 bash "$HOME/sglang-V100/scripts/smoke_v100.sh"
 ```
 
+
+
 ## Docker
 
 Pull the published image:
@@ -75,7 +137,11 @@ mkdir -p "$HOME/.cache/huggingface"
 docker volume create sglang-v100-jit
 ```
 
+
+
 ## MiniMax-H3 video and audio
+
+
 
 ### Serve H3 on the host
 
@@ -132,6 +198,8 @@ sglang serve \
   --port 30010
 ```
 
+
+
 ### Serve H3 from Docker
 
 ```bash
@@ -162,6 +230,8 @@ docker run --rm --gpus all --network host --ipc host \
   --host 0.0.0.0 \
   --port 30010
 ```
+
+
 
 ### Generate a text-to-video-and-audio clip
 
@@ -198,6 +268,8 @@ done
 curl -sS -L "http://127.0.0.1:30010/v1/videos/$video_id/content" \
   -o minimax-h3-t2va.mp4
 ```
+
+
 
 ### Generate from a first frame
 
@@ -292,12 +364,14 @@ capacity is acceptable.
 Measured on V100-SXM2-32GB with FP8 weights, FP16 KV, DSpark block 7, one
 cold-cache request, and 256 greedy output tokens:
 
-| Input | TP2 prefill | TP4 prefill | TP2 decode | TP4 decode |
-| ---: | ---: | ---: | ---: | ---: |
-| 1K | 1,761 tok/s | 2,749 tok/s | 76.5 tok/s | 107.8 tok/s |
-| 9K | 1,888 tok/s | 3,355 tok/s | 60.7 tok/s | 84.7 tok/s |
-| 17K | 1,778 tok/s | 3,278 tok/s | 56.9 tok/s | 86.7 tok/s |
-| 25K | 1,686 tok/s | 3,140 tok/s | 51.9 tok/s | 78.3 tok/s |
+
+| Input | TP2 prefill | TP4 prefill | TP2 decode | TP4 decode  |
+| ----- | ----------- | ----------- | ---------- | ----------- |
+| 1K    | 1,761 tok/s | 2,749 tok/s | 76.5 tok/s | 107.8 tok/s |
+| 9K    | 1,888 tok/s | 3,355 tok/s | 60.7 tok/s | 84.7 tok/s  |
+| 17K   | 1,778 tok/s | 3,278 tok/s | 56.9 tok/s | 86.7 tok/s  |
+| 25K   | 1,686 tok/s | 3,140 tok/s | 51.9 tok/s | 78.3 tok/s  |
+
 
 Across the complete 1K-to-25K sweep, TP4 is 1.81x faster for prefill and
 1.44x faster for decode by geometric mean. See the
@@ -344,6 +418,8 @@ sglang serve \
   --speculative-draft-model-quantization unquant \
   --reasoning-parser qwen3
 ```
+
+
 
 ### Qwen3.6-27B-FP8 with DFlash
 
@@ -411,6 +487,8 @@ sglang serve \
   --tool-call-parser qwen3_coder
 ```
 
+
+
 ### Qwen3.5-122B-A10B GPTQ-Int4 with DFlash
 
 ```bash
@@ -443,6 +521,8 @@ sglang serve \
   --reasoning-parser qwen3 \
   --tool-call-parser qwen3_coder
 ```
+
+
 
 ### Poolside Laguna-S-2.1 INT4 with DFlash
 
@@ -517,6 +597,8 @@ docker run --rm --gpus all --network host --ipc host \
   --tool-call-parser qwen3_coder
 ```
 
+
+
 ## OpenAI-compatible chat request
 
 ```bash
@@ -530,7 +612,11 @@ curl -sS http://127.0.0.1:8082/v1/chat/completions \
   }' | jq
 ```
 
+
+
 ## Additional example serve commands
+
+
 
 ### Qwen3.5-122B-A10B GPTQ-Int4 target only
 
@@ -556,6 +642,8 @@ sglang serve \
   --enable-nccl-nvls
 ```
 
+
+
 ### Qwen3.5-122B-A10B AWQ target only
 
 ```bash
@@ -579,6 +667,8 @@ sglang serve \
   --cuda-graph-bs 1 2 4 \
   --enable-nccl-nvls
 ```
+
+
 
 ### Qwen3.6-35B-A3B FP16 target only
 
@@ -607,6 +697,8 @@ sglang serve \
   --tool-call-parser qwen3_coder
 ```
 
+
+
 ### Qwen3.6-35B-A3B AWQ target only
 
 ```bash
@@ -630,6 +722,8 @@ sglang serve \
   --cuda-graph-bs 1 2 4 \
   --enable-nccl-nvls
 ```
+
+
 
 ### Qwen3.6-27B FP16 target only
 
@@ -656,6 +750,8 @@ sglang serve \
   --reasoning-parser qwen3 \
   --tool-call-parser qwen3_coder
 ```
+
+
 
 ### Qwen3.6-27B-FP8 target only
 
@@ -685,6 +781,8 @@ sglang serve \
   --tool-call-parser qwen3_coder
 ```
 
+
+
 ### Poolside Laguna-S-2.1 INT4 target only
 
 ```bash
@@ -713,6 +811,8 @@ sglang serve \
   --reasoning-parser poolside_v1 \
   --tool-call-parser poolside_v1
 ```
+
+
 
 ### Qwen3.6-27B FP16 with DFlash
 
@@ -746,6 +846,8 @@ sglang serve \
   --tool-call-parser qwen3_coder
 ```
 
+
+
 ### Qwen3.6-35B-A3B AWQ with DFlash
 
 ```bash
@@ -778,6 +880,8 @@ sglang serve \
   --tool-call-parser qwen3_coder
 ```
 
+
+
 ### Qwen3.5-122B-A10B GPTQ-Int4 with MTP
 
 ```bash
@@ -808,6 +912,8 @@ sglang serve \
   --speculative-num-draft-tokens 4
 ```
 
+
+
 ### Qwen3.6-27B FP16 with MTP
 
 ```bash
@@ -836,3 +942,4 @@ sglang serve \
   --speculative-eagle-topk 1 \
   --speculative-num-draft-tokens 4
 ```
+
