@@ -18,7 +18,10 @@ from sglang.srt.layers.attention.flash_attn_v100_backend import (
     FlashAttnV100Backend,
     _dflash_target_xqa_requested,
     _get_native_paged_attention_params,
+    _hf_draft_is_non_causal,
     _is_dflash_draft_native_shape_supported,
+    _native_paged_window_size,
+    _native_smallq_seq_lens,
     _should_skip_triton_prefill,
 )
 from sglang.srt.layers.radix_attention import AttentionType
@@ -787,6 +790,7 @@ def test_dflash_mamba_tracking_uses_post_commit_sequence_lengths():
         (AttentionType.DECODER, 2047, (True, 2047)),
         (AttentionType.DECODER, -1, (True, -1)),
         (AttentionType.ENCODER_ONLY, -1, (False, -1)),
+        (AttentionType.ENCODER_ONLY, 2047, (False, 2047)),
     ],
 )
 def test_v100_native_attention_uses_per_layer_dflash_mask(attn_type, window, expected):
@@ -797,6 +801,50 @@ def test_v100_native_attention_uses_per_layer_dflash_mask(attn_type, window, exp
     )
 
     assert _get_native_paged_attention_params(layer, True) == expected
+
+
+def test_v100_native_paged_window_size_is_bidirectional_for_non_causal():
+    assert _native_paged_window_size(True, 2047) == (2047, 0)
+    assert _native_paged_window_size(False, 2047) == (2047, 2047)
+    assert _native_paged_window_size(False, -1) == (-1, -1)
+
+
+def test_v100_smallq_seq_lens_causal_keeps_prefix_plus_offset():
+    prefix = torch.tensor([4, 10], dtype=torch.int32)
+    query = torch.tensor([8, 8], dtype=torch.int32)
+    got = _native_smallq_seq_lens(prefix, query, bidirectional=False)
+    assert got.tolist() == [5, 6, 7, 8, 9, 10, 11, 12, 11, 12, 13, 14, 15, 16, 17, 18]
+
+
+def test_v100_smallq_seq_lens_bidirectional_exposes_full_block():
+    prefix = torch.tensor([4, 10], dtype=torch.int32)
+    query = torch.tensor([8, 8], dtype=torch.int32)
+    got = _native_smallq_seq_lens(prefix, query, bidirectional=True)
+    assert got.tolist() == [12] * 8 + [18] * 8
+
+
+def test_v100_draft_non_causal_flag_reads_hf_config():
+    assert _hf_draft_is_non_causal(SimpleNamespace(is_draft_worker=False)) is False
+    assert (
+        _hf_draft_is_non_causal(
+            SimpleNamespace(
+                is_draft_worker=True,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(is_causal=False)
+                ),
+            )
+        )
+        is True
+    )
+    assert (
+        _hf_draft_is_non_causal(
+            SimpleNamespace(
+                is_draft_worker=True,
+                model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+            )
+        )
+        is False
+    )
 
 
 @pytest.mark.parametrize(

@@ -1,7 +1,8 @@
 import logging
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 
 from sglang.srt.distributed import get_tp_group
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -20,6 +21,7 @@ from sglang.srt.speculative.dflash_utils import (
     apply_dflash_verify_logits_adjustments,
     compute_dflash_correct_drafts_and_bonus,
     compute_dflash_sampling_correct_drafts_and_bonus,
+    is_dense_head_weight,
     is_dflash_sampling_verify_available,
     synchronize_dflash_sampling_results,
 )
@@ -36,6 +38,89 @@ from sglang.srt.speculative.triton_ops.dflash_prepare_block import (
 from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
+
+
+def _is_all_greedy(sampling_info) -> bool:
+    return sampling_info is None or sampling_info.is_all_greedy
+
+
+def _resolve_greedy_mask(*, bs: int, sampling_info, device) -> torch.Tensor:
+    if sampling_info is None:
+        return torch.ones(bs, dtype=torch.bool, device=device)
+    return (sampling_info.top_ks <= 1).view(-1)[:bs]
+
+
+def _selector_lattice(draft_model, pred_hidden, anchor_token_ids):
+    bs, num_pred = pred_hidden.shape[0], pred_hidden.shape[1]
+    candidate_ids, unary_logits = draft_model.compute_candidates(
+        pred_hidden.reshape(-1, pred_hidden.shape[-1])
+    )
+    candidate_ids = candidate_ids.view(bs, num_pred, -1)
+    return candidate_ids, draft_model.candidate_selector.build_lattice(
+        candidate_ids=candidate_ids,
+        unary_logits=unary_logits.view(bs, num_pred, -1),
+        hidden_states=pred_hidden,
+        anchor_token_ids=anchor_token_ids,
+    )
+
+
+class _SelectorDraftSampler:
+    """Selector decode folded into the draft CUDA graph, greedy and T>0 alike.
+
+    One captured graph serves both: it always walks the sampling path, and a static
+    greedy_mask selects the argmax per row.
+    """
+
+    def __init__(self, *, draft_model, block_size, max_bs, device) -> None:
+        self.draft_model = draft_model
+        self.selector = draft_model.candidate_selector
+        self.block_size = int(block_size)
+        max_bs, gamma, top_k = int(max_bs), self.block_size - 1, self.selector.top_k
+        self.out = torch.empty((max_bs * gamma,), dtype=torch.int64, device=device)
+        self.temperatures = torch.ones((max_bs,), dtype=torch.float32, device=device)
+        self.greedy_mask = torch.ones((max_bs,), dtype=torch.bool, device=device)
+        self.uniforms = torch.empty((max_bs, gamma), dtype=torch.float32, device=device)
+        self.candidate_out = torch.empty(
+            (max_bs, gamma, top_k), dtype=torch.int64, device=device
+        )
+        self.q_out = torch.empty(
+            (max_bs, gamma, top_k), dtype=torch.float32, device=device
+        )
+
+    def stage_sampling_params(self, *, bs: int, sampling_info) -> None:
+        """Host-side refresh of the static sampling params; must run before replay."""
+        if sampling_info is None:
+            self.temperatures[:bs].fill_(1.0)
+            self.greedy_mask[:bs].fill_(True)
+            return
+        torch.clamp(
+            sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
+            min=1e-5,
+            out=self.temperatures[:bs],
+        )
+        self.greedy_mask[:bs].copy_(
+            _resolve_greedy_mask(
+                bs=bs, sampling_info=sampling_info, device=self.greedy_mask.device
+            )
+        )
+
+    def __call__(self, hidden_states, input_ids) -> None:
+        bs = hidden_states.shape[0] // self.block_size
+        block_ids = input_ids.view(bs, self.block_size)
+        hs = hidden_states.view(bs, self.block_size, -1)[:, 1:, :]
+        candidate_ids, scores = _selector_lattice(
+            self.draft_model, hs, block_ids[:, 0]
+        )
+        tokens, q_rows = self.selector.sample_path(
+            candidate_ids=candidate_ids,
+            scores=scores,
+            uniforms=self.uniforms[:bs].uniform_(),
+            temperatures=self.temperatures[:bs],
+            greedy_mask=self.greedy_mask[:bs],
+        )
+        self.out[: tokens.numel()].copy_(tokens.reshape(-1))
+        self.candidate_out[:bs].copy_(candidate_ids)
+        self.q_out[:bs].copy_(q_rows)
 
 
 class DFlashWorkerV2(DFlashWorker):
@@ -79,6 +164,13 @@ class DFlashWorkerV2(DFlashWorker):
         self._bonus_id_bufs: List[torch.Tensor] = []
         self._out_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
+        self._selector = getattr(self.draft_model, "candidate_selector", None)
+        self._selector_sampler: Optional[_SelectorDraftSampler] = None
+        self._selector_sample: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        self._selector_sampling_info = None
+        self._draft_probs_buf: Optional[torch.Tensor] = None
+        if self._selector is not None:
+            self._install_selector_draft_sampler(server_args)
 
     @property
     def spec_v2_attn_backends(self) -> tuple:
@@ -137,9 +229,63 @@ class DFlashWorkerV2(DFlashWorker):
             self._new_seq_lens_bufs[slot][:bs],
         )
 
+    def _install_selector_draft_sampler(self, server_args: ServerArgs) -> None:
+        target_model = self.target_worker.model_runner.model
+        lm_head = getattr(target_model, "lm_head", None)
+        weight = getattr(lm_head, "weight", None) if lm_head is not None else None
+        if not is_dense_head_weight(weight):
+            raise RuntimeError(
+                "DFlash2 selector requires a dense FP16/BF16/FP32 target lm_head."
+            )
+        self.draft_model.lm_head = lm_head
+        fold_selector = self._draft_cuda_graph_deferred and not (
+            torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
+        )
+        if not fold_selector:
+            if self.tp_rank == 0:
+                logger.info(
+                    "DFLASH eager selector enabled."
+                    + (
+                        " SM70 keeps the draft CUDA graph as the backbone only."
+                        if torch.cuda.is_available()
+                        and torch.cuda.get_device_capability()[0] < 8
+                        else ""
+                    )
+                )
+            return
+
+        graph_bs = server_args.cuda_graph_bs or [server_args.cuda_graph_max_bs or 1]
+        self._selector_sampler = _SelectorDraftSampler(
+            draft_model=self.draft_model,
+            block_size=self.block_size,
+            max_bs=max(int(bs) for bs in graph_bs),
+            device=self.device,
+        )
+
+        def _capture_proposal(_runner, out, forward_batch, _num_tokens):
+            hidden_states = getattr(out, "hidden_states", None)
+            if hidden_states is None:
+                raise RuntimeError(
+                    "DFLASH selector graph sampler requires draft hidden states."
+                )
+            assert self._selector_sampler is not None
+            self._selector_sampler(hidden_states, forward_batch.input_ids)
+
+        self.draft_model_runner.capture_tail_hooks.append(_capture_proposal)
+        self.draft_model_runner.server_args.disable_cuda_graph = False
+        self.draft_worker.server_args.disable_cuda_graph = False
+        self.draft_model_runner.init_device_graphs()
+        if self.tp_rank == 0:
+            logger.info(
+                "DFLASH selector decode (greedy + sampling) folded into the "
+                "draft CUDA graph."
+            )
+
     def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
         sampling_info = batch.sampling_info
         if sampling_info is None or sampling_info.is_all_greedy:
+            return
+        if self._selector is not None:
             return
 
         if (
@@ -165,6 +311,7 @@ class DFlashWorkerV2(DFlashWorker):
         """Populate the target verification chain from draft hidden states.
 
         Plain DFlash predicts positions 1..N from the preceding masked block.
+        DFlash2 selector drafts walk a top-K lattice instead of independent argmax.
         DSpark overrides this hook because its Markov head predicts gamma tokens
         from all gamma draft positions.
         """
@@ -173,14 +320,193 @@ class DFlashWorkerV2(DFlashWorker):
                 "DFLASH draft forward width must match its verify width, got "
                 f"{draft_hidden.shape[1]} and {self.block_size}."
             )
-        draft_next = self._greedy_sample_from_vocab_parallel_head(
-            hidden_states=draft_hidden[:, 1:, :].reshape(
-                -1, draft_hidden.shape[-1]
-            ),
-            lm_head=lm_head,
-        ).view(draft_hidden.shape[0], int(self.block_size) - 1)
+        if self._selector is not None:
+            draft_next = self._propose_selector_tokens(
+                draft_hidden=draft_hidden,
+                block_ids=block_ids,
+                lm_head=lm_head,
+                can_run_graph=can_run_graph,
+            )
+        else:
+            draft_next = self._greedy_sample_from_vocab_parallel_head(
+                hidden_states=draft_hidden[:, 1:, :].reshape(
+                    -1, draft_hidden.shape[-1]
+                ),
+                lm_head=lm_head,
+            ).view(draft_hidden.shape[0], int(self.block_size) - 1)
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(draft_next)
+
+    def _propose_selector_tokens(
+        self,
+        *,
+        draft_hidden: torch.Tensor,
+        block_ids: torch.Tensor,
+        lm_head,
+        can_run_graph: bool,
+    ) -> torch.Tensor:
+        sampling_info = self._selector_sampling_info
+        bs = int(draft_hidden.shape[0])
+        gamma = int(self.block_size) - 1
+        if self._selector_sampler is not None and can_run_graph:
+            draft_next = self._selector_sampler.out[: bs * gamma].view(bs, gamma)
+            if not _is_all_greedy(sampling_info):
+                self._selector_sample = (
+                    self._selector_sampler.candidate_out[:bs],
+                    self._selector_sampler.q_out[:bs],
+                )
+            return draft_next
+        return self._propose_selector_block(
+            draft_hidden=draft_hidden,
+            block_ids=block_ids,
+            lm_head=lm_head,
+            sampling_info=sampling_info,
+        )
+
+    def _propose_selector_block(
+        self,
+        *,
+        draft_hidden: torch.Tensor,
+        block_ids: torch.Tensor,
+        lm_head,
+        sampling_info,
+    ) -> torch.Tensor:
+        if getattr(self.draft_model, "lm_head", None) is None:
+            self.draft_model.lm_head = lm_head
+        pred_hidden = draft_hidden[:, 1:, :]
+        num_pred = int(pred_hidden.shape[1])
+        candidate_ids, scores = _selector_lattice(
+            self.draft_model, pred_hidden, block_ids[:, 0]
+        )
+        device = pred_hidden.device
+        temperatures = (
+            torch.ones(pred_hidden.shape[0], dtype=torch.float32, device=device)
+            if sampling_info is None
+            else sampling_info.temperatures.view(-1)
+            .to(device=device, dtype=torch.float32)
+            .clamp_min(1e-5)
+        )
+        tokens, q_rows = self._selector.sample_path(
+            candidate_ids=candidate_ids,
+            scores=scores,
+            uniforms=torch.rand(
+                pred_hidden.shape[0],
+                num_pred,
+                dtype=torch.float32,
+                device=device,
+            ),
+            temperatures=temperatures[: pred_hidden.shape[0]],
+            greedy_mask=_resolve_greedy_mask(
+                bs=int(pred_hidden.shape[0]),
+                sampling_info=sampling_info,
+                device=device,
+            ),
+        )
+        if not _is_all_greedy(sampling_info):
+            self._selector_sample = (candidate_ids, q_rows)
+        return tokens.view(pred_hidden.shape[0], num_pred)
+
+    def _selector_sampling_accept(
+        self,
+        *,
+        candidates: torch.Tensor,
+        next_token_logits: torch.Tensor,
+        candidate_ids: torch.Tensor,
+        q_rows: torch.Tensor,
+        sampling_info,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Leviathan reject sampling with the selector's sparse q, in PyTorch.
+
+        Scatter q onto the vocabulary, then accept while u < min(1, p/q) and
+        sample the bonus from relu(p-q) at the first reject (or from the last
+        target row if every draft is kept).
+        """
+        bs, block = candidates.shape
+        gamma = block - 1
+        vocab = int(next_token_logits.shape[-1])
+        device = candidates.device
+        temps = torch.repeat_interleave(
+            sampling_info.temperatures.view(-1)[:bs].to(device=device, dtype=torch.float32),
+            block,
+            dim=0,
+        ).clamp_min(1e-5)
+        scaled = next_token_logits.float() / temps.unsqueeze(-1)
+        if bool(getattr(sampling_info, "need_top_k_sampling", True)):
+            top_ks = torch.repeat_interleave(
+                sampling_info.top_ks.view(-1)[:bs].to(device=device, dtype=torch.int64),
+                block,
+                dim=0,
+            ).clamp(min=1, max=vocab)
+            max_k = int(top_ks.max().item())
+            if 0 < max_k < vocab:
+                vals, idx = torch.topk(scaled, k=max_k, dim=-1)
+                valid = torch.arange(max_k, device=device, dtype=torch.int64)[
+                    None, :
+                ] < top_ks.unsqueeze(1)
+                masked = torch.full_like(scaled, float("-inf"))
+                masked.scatter_(-1, idx, vals.masked_fill(~valid, float("-inf")))
+                scaled = masked
+        target_probs = torch.softmax(scaled, dim=-1).view(bs, block, vocab)
+        if bool(getattr(sampling_info, "need_top_p_sampling", False)):
+            top_ps = sampling_info.top_ps.view(-1)[:bs].to(
+                device=device, dtype=torch.float32
+            )
+            flat = target_probs.reshape(bs * block, vocab)
+            repeated_p = torch.repeat_interleave(top_ps, block, dim=0)
+            sorted_probs, sorted_idx = torch.sort(flat, dim=-1, descending=True)
+            keep = (sorted_probs.cumsum(dim=-1) - sorted_probs) <= repeated_p.unsqueeze(
+                1
+            )
+            keep[:, 0] = True
+            filtered = torch.zeros_like(flat)
+            filtered.scatter_(-1, sorted_idx, sorted_probs * keep)
+            target_probs = (
+                filtered / filtered.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            ).view(bs, block, vocab)
+
+        buffer = self._draft_probs_buf
+        if buffer is None or buffer.shape[0] < bs or buffer.shape[1:] != (gamma, vocab):
+            cap = bs if buffer is None else max(bs, buffer.shape[0] * 2)
+            buffer = torch.zeros(
+                (cap, gamma, vocab), dtype=torch.float32, device=device
+            )
+            self._draft_probs_buf = buffer
+        draft_probs = buffer[:bs]
+        draft_probs.zero_()
+        draft_probs.scatter_(-1, candidate_ids.long(), q_rows.float())
+
+        proposed = candidates[:, 1:].long()
+        p_tok = (
+            target_probs[:, :gamma]
+            .gather(-1, proposed.unsqueeze(-1))
+            .squeeze(-1)
+        )
+        q_tok = draft_probs.gather(-1, proposed.unsqueeze(-1)).squeeze(-1).clamp_min(
+            1e-10
+        )
+        uniforms = torch.rand((bs, gamma), dtype=torch.float32, device=device)
+        accept = uniforms < (p_tok / q_tok).clamp(max=1.0)
+        correct_len = accept.to(torch.int32).cumprod(dim=1).sum(dim=1)
+
+        reject_idx = correct_len.clamp(max=gamma - 1).to(torch.int64)
+        batch_idx = torch.arange(bs, device=device)
+        residual = (
+            target_probs[batch_idx, reject_idx] - draft_probs[batch_idx, reject_idx]
+        ).clamp_min(0)
+        all_accept = correct_len == gamma
+        bonus_probs = torch.where(
+            all_accept.unsqueeze(-1), target_probs[:, -1], residual
+        )
+        mass = bonus_probs.sum(dim=-1, keepdim=True)
+        fallback = torch.where(
+            all_accept.unsqueeze(-1),
+            target_probs[:, -1],
+            target_probs[batch_idx, reject_idx],
+        )
+        bonus_probs = torch.where(mass > 1e-12, bonus_probs / mass.clamp_min(1e-12), fallback)
+        bonus_tokens = torch.multinomial(bonus_probs, num_samples=1).squeeze(-1)
+        draft_probs.scatter_(-1, candidate_ids.long(), 0.0)
+        return correct_len.to(torch.int32), bonus_tokens.to(torch.int64)
 
     def _make_next_draft_input_prefill(
         self,
@@ -480,6 +806,13 @@ class DFlashWorkerV2(DFlashWorker):
             capture_hidden_mode=CaptureHiddenMode.NULL,
         )
 
+        self._selector_sample = None
+        self._selector_sampling_info = batch.sampling_info
+        if self._selector_sampler is not None:
+            self._selector_sampler.stage_sampling_params(
+                bs=bs, sampling_info=batch.sampling_info
+            )
+
         with torch.inference_mode():
             draft_out = self.draft_model_runner.forward(forward_batch)
         draft_logits_output = draft_out.logits_output
@@ -556,7 +889,39 @@ class DFlashWorkerV2(DFlashWorker):
 
         candidates = draft_tokens
         new_seq_lens = None
-        if (
+        if self._selector_sample is not None:
+            if sampling_info is None:
+                raise RuntimeError(
+                    "DFLASH selector T>0 verify is missing sampling_info."
+                )
+            selector_candidate_ids, selector_q_rows = self._selector_sample
+            accept_len, bonus = self._selector_sampling_accept(
+                candidates=candidates,
+                next_token_logits=logits_output.next_token_logits,
+                candidate_ids=selector_candidate_ids,
+                q_rows=selector_q_rows,
+                sampling_info=sampling_info,
+            )
+            accept_len, bonus = synchronize_dflash_sampling_results(
+                correct_len=accept_len,
+                bonus=bonus,
+                tp_group=get_tp_group(),
+            )
+            commit_lens = accept_len.to(torch.int32) + 1
+            out_tokens = torch.empty(
+                (bs, int(self.block_size)), dtype=torch.int64, device=device
+            )
+            if int(self.block_size) > 1:
+                out_tokens[:, : int(self.block_size) - 1].copy_(candidates[:, 1:])
+            out_tokens[:, int(self.block_size) - 1].fill_(0)
+            out_tokens.scatter_(1, accept_len.to(torch.int64)[:, None], bonus[:, None])
+        elif (
+            self._selector is not None
+            and sampling_info is not None
+            and not sampling_info.is_all_greedy
+        ):
+            raise RuntimeError("DFLASH selector T>0 verify missing draft q.")
+        elif (
             sampling_info is not None
             and not sampling_info.is_all_greedy
             and is_dflash_sampling_verify_available()

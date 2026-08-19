@@ -1,7 +1,8 @@
 """Paged FlashAttention forward kernel for V100 (SM70).
    4D page-by-page loading handles scattered vLLM page blocks correctly.
    Dynamic tensor shapes via T.dynamic. Supports causal full attention, causal
-   sliding-window attention, and bidirectional full attention.
+   sliding-window attention, bidirectional full attention, and bidirectional
+   sliding-window attention.
    Supports split-KV for long-sequence parallelism (num_splits > 1).
 
    HD 512 (dim > 256) uses KV-union optimization where K and V share the same
@@ -158,9 +159,28 @@ def _paged_kernel_func(batch, heads, heads_kv, dim, page_block_size,
                                     )
                             else:
                                 for i, j in T.Parallel(block_M, block_N):
+                                    q_pos = bx * block_M + i
                                     kv_pos = split_start + k * block_N + j
+                                    window_ok = (
+                                        (
+                                            kv_pos
+                                            >= prefix_kv_lens[bz]
+                                            + q_pos
+                                            - sliding_window_size
+                                        )
+                                        & (
+                                            kv_pos
+                                            <= prefix_kv_lens[bz]
+                                            + q_pos
+                                            + sliding_window_size
+                                        )
+                                        if sliding_window_size >= 0
+                                        else True
+                                    )
                                     acc_s[i, j] = T.if_then_else(
-                                        kv_pos < cache_seqlens[bz], 0, -T.infinity(acc_s.dtype)
+                                        (kv_pos < cache_seqlens[bz]) & window_ok,
+                                        T.cast(0, T.float32),
+                                        -T.infinity(acc_s.dtype),
                                     )
 
                             T.gemm(Q_shared, K_ref, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
@@ -271,13 +291,21 @@ def _paged_kernel_func(batch, heads, heads_kv, dim, page_block_size,
                                     block_N,
                                 ),
                             )
-                            if is_causal and sliding_window_size >= 0
+                            if sliding_window_size >= 0
                             else 0
                         )
                         loop_end = (
-                            T.min(T.ceildiv(cache_seqlens[bz], block_N),
-                                  T.ceildiv(prefix_kv_lens[bz] + bx * block_M + block_M, block_N))
-                            if is_causal
+                            T.min(
+                                T.ceildiv(cache_seqlens[bz], block_N),
+                                T.ceildiv(
+                                    prefix_kv_lens[bz]
+                                    + bx * block_M
+                                    + block_M
+                                    + (0 if is_causal else sliding_window_size),
+                                    block_N,
+                                ),
+                            )
+                            if is_causal or sliding_window_size >= 0
                             else T.ceildiv(cache_seqlens[bz], block_N)
                         )
 
@@ -316,8 +344,28 @@ def _paged_kernel_func(batch, heads, heads_kv, dim, page_block_size,
                                     )
                             else:
                                 for i, j in T.Parallel(block_M, block_N):
+                                    q_pos = bx * block_M + i
+                                    kv_pos = k * block_N + j
+                                    window_ok = (
+                                        (
+                                            kv_pos
+                                            >= prefix_kv_lens[bz]
+                                            + q_pos
+                                            - sliding_window_size
+                                        )
+                                        & (
+                                            kv_pos
+                                            <= prefix_kv_lens[bz]
+                                            + q_pos
+                                            + sliding_window_size
+                                        )
+                                        if sliding_window_size >= 0
+                                        else True
+                                    )
                                     acc_s[i, j] = T.if_then_else(
-                                        k * block_N + j < cache_seqlens[bz], 0, -T.infinity(acc_s.dtype)
+                                        (kv_pos < cache_seqlens[bz]) & window_ok,
+                                        0,
+                                        -T.infinity(acc_s.dtype),
                                     )
 
                             T.gemm(Q_shared, K_ref, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)

@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 from copy import deepcopy
@@ -46,6 +47,31 @@ _SUPPORTED_DFLASH_DRAFT_BACKENDS = (
     "triton",
     "ascend",
 )
+
+
+def _peek_dflash_selector_rank(server_args: ServerArgs) -> int:
+    """Read selector_rank from the draft HF config before TpModelWorker captures graphs."""
+    if server_args.speculative_algorithm == "DSPARK":
+        return 0
+    draft_path = server_args.speculative_draft_model_path
+    if not draft_path:
+        return 0
+    try:
+        from sglang.srt.utils.hf_transformers_utils import get_config
+
+        draft_hf_config = get_config(
+            draft_path,
+            trust_remote_code=server_args.trust_remote_code,
+            revision=server_args.speculative_draft_model_revision,
+            model_override_args=json.loads(server_args.json_model_override_args),
+        )
+        parsed = parse_dflash_draft_config(draft_hf_config=draft_hf_config)
+        return int(parsed.selector_rank or 0)
+    except Exception as e:
+        logger.warning(
+            "Failed to inspect DFLASH selector_rank before draft load: %s", e
+        )
+        return 0
 
 
 def _resolve_dflash_draft_attention_backend(draft_backend: Optional[str]) -> str:
@@ -163,13 +189,37 @@ class DFlashWorker:
         draft_server_args.prefill_attention_backend = None
         draft_server_args.decode_attention_backend = None
         draft_server_args.attention_backend = draft_backend
-        # Dense DSpark appends its Markov proposal head to the draft CUDA graph.
-        # Defer only that graph until the subclass has installed the hook;
-        # ordinary DFlash keeps its existing initialization lifecycle.
+        # Dense DSpark and DFlash2 selector both append a proposal tail to the
+        # draft CUDA graph. Defer capture until the subclass installs that hook.
+        # Ordinary DFlash1 (no selector) keeps its existing initialization lifecycle.
+        selector_rank = _peek_dflash_selector_rank(server_args)
+        # Selector decode does top-k, TP all-gather, and a Triton walk. Those
+        # allocate, so SM70 keeps the draft CUDA graph as the backbone only and
+        # runs the selector eagerly after replay. Ampere+ can fold the tail.
+        fold_selector = selector_rank > 0 and not (
+            torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
+        )
+        if (
+            selector_rank > 0
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability()[0] < 8
+        ):
+            # Bidirectional TARGET_VERIFY on SM70 NaNs under CUDA-graph replay;
+            # the captured dummy uses seq_len=1 (kv_indptr=[0,1]).
+            draft_server_args.disable_cuda_graph = True
+            if tp_rank == 0:
+                logger.info(
+                    "DFLASH2 SM70: draft CUDA graph disabled for bidirectional SWA."
+                )
         self._draft_cuda_graph_deferred = (
-            server_args.speculative_algorithm == "DSPARK"
-            and not draft_server_args.disable_cuda_graph
-            and envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
+            not draft_server_args.disable_cuda_graph
+            and (
+                (
+                    server_args.speculative_algorithm == "DSPARK"
+                    and envs.SGLANG_DSPARK_FOLDED_PROPOSAL.get()
+                )
+                or fold_selector
+            )
         )
         if self._draft_cuda_graph_deferred:
             draft_server_args.disable_cuda_graph = True
@@ -221,6 +271,16 @@ class DFlashWorker:
                     model_block_size,
                 )
         self.speculative_num_draft_tokens = int(self.block_size)
+        if hasattr(self.draft_model, "set_block_size"):
+            self.draft_model.set_block_size(self.block_size)
+        if (
+            type(self) is DFlashWorker
+            and getattr(self.draft_model, "candidate_selector", None) is not None
+        ):
+            raise RuntimeError(
+                "DFlash2 selector drafts require SGLANG_ENABLE_SPEC_V2=1 "
+                "(DFlashWorkerV2)."
+            )
 
         self._mask_token = draft_config.mask_token
         self._mask_token_id_override = draft_config.mask_token_id
@@ -246,6 +306,18 @@ class DFlashWorker:
                 self._mask_token_id,
                 self._mask_token_id_override,
             )
+            if draft_config.conv_kernel_size:
+                logger.info(
+                    "DFLASH grouped conv enabled. taps=%s, group=%s",
+                    draft_config.conv_kernel_size,
+                    draft_config.conv_group_size,
+                )
+            if draft_config.selector_rank:
+                logger.info(
+                    "DFLASH selector enabled. rank=%s, top_k=%s",
+                    draft_config.selector_rank,
+                    draft_config.selector_top_k,
+                )
 
         self._block_pos_offsets = torch.arange(
             self.block_size, device=self.device, dtype=torch.int64
@@ -1207,7 +1279,6 @@ class DFlashWorker:
 
         with torch.inference_mode():
             ctx_hidden = self.draft_model.project_target_hidden(target_hidden)
-
             if cache_loc_2d is not None:
                 bs = int(commit_lens.shape[0])
                 if int(cache_loc_2d.shape[0]) != bs:

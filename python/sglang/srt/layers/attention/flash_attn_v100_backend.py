@@ -66,12 +66,65 @@ def _get_native_paged_attention_params(
     )
     sliding_window_size = (
         int(layer.sliding_window_size)
-        if causal
-        and layer.sliding_window_size is not None
-        and layer.sliding_window_size >= 0
+        if layer.sliding_window_size is not None and layer.sliding_window_size >= 0
         else -1
     )
     return causal, sliding_window_size
+
+
+def _native_paged_window_size(
+    causal: bool, sliding_window_size: int
+) -> tuple[int, int]:
+    """Flash-style (left, right) window. Causal SWA is (W, 0); bidirectional is (W, W)."""
+    if sliding_window_size < 0:
+        return (-1, -1)
+    return (sliding_window_size, 0 if causal else sliding_window_size)
+
+
+def _hf_draft_is_non_causal(model_runner) -> bool:
+    """True when the draft HF config sets is_causal=false (DFlash2 bidirectional SWA)."""
+    if not getattr(model_runner, "is_draft_worker", False):
+        return False
+    hf = getattr(getattr(model_runner, "model_config", None), "hf_config", None)
+    return hf is not None and getattr(hf, "is_causal", True) is False
+
+
+def _native_smallq_seq_lens(
+    prefix_lens: torch.Tensor,
+    query_lens: torch.Tensor,
+    *,
+    bidirectional: bool,
+) -> torch.Tensor:
+    """Per-query KV length for XQA smallq decode.
+
+    Causal decode places query i at ``prefix + i + 1``, so later tokens in the
+    draft block are invisible. XQA treats ``seq_lens`` as the decode position:
+    the only way a query can see later mask tokens is to give every row the
+    full ``prefix + block`` length. DFlash2 (is_causal=false) needs that.
+    """
+    prefix_lens = prefix_lens.to(dtype=torch.int32)
+    query_lens = query_lens.to(dtype=torch.int32)
+    if query_lens.numel() == 0:
+        return torch.empty((0,), dtype=torch.int32, device=prefix_lens.device)
+    total = int(query_lens.sum().item())
+    repeated_prefix = torch.repeat_interleave(
+        prefix_lens, query_lens, output_size=total
+    )
+    if bidirectional:
+        repeated_block = torch.repeat_interleave(
+            query_lens, query_lens, output_size=total
+        )
+        return (repeated_prefix + repeated_block).contiguous()
+    query_start = torch.zeros_like(query_lens)
+    if query_lens.numel() > 1:
+        query_start[1:] = torch.cumsum(query_lens, dim=0)[:-1]
+    repeated_starts = torch.repeat_interleave(
+        query_start, query_lens, output_size=total
+    )
+    token_indices = torch.arange(
+        total, dtype=torch.int32, device=prefix_lens.device
+    )
+    return (repeated_prefix + token_indices - repeated_starts + 1).contiguous()
 
 
 def _is_dflash_draft_native_shape_supported(
@@ -265,6 +318,11 @@ class FlashAttnV100Backend(AttentionBackend):
         self.model_runner = model_runner
         self.device = model_runner.device
         self.page_size = model_runner.page_size
+        self._draft_bidirectional_smallq = _hf_draft_is_non_causal(model_runner)
+        if self._draft_bidirectional_smallq:
+            logger.info(
+                "DFLASH XQA smallq uses full-block seq_lens for bidirectional SWA."
+            )
         if self.page_size != V100_PAGE_SIZE:
             logger.warning(
                 f"flash_attn_v100 backend expects page_size={V100_PAGE_SIZE}, "
@@ -508,15 +566,20 @@ class FlashAttnV100Backend(AttentionBackend):
         if not forward_mode.is_target_verify():
             return False
         if self.model_runner.is_draft_worker:
-            # The DFlash drafter runs a causal 16-token block through four
-            # sliding-attention layers. Triton's SM70 FP8 extend kernel assigns
-            # one program per head and serializes the 2K window (~10 ms/layer).
-            # 1Cat's paged XQA kernel supports this H128, GQA-4 layout and
-            # sliding-window mask, while preserving the drafter's own paged
-            # cache. Keep an escape hatch for A/B testing and fall back cleanly
-            # when XQA or native E4M3 conversion is unavailable.
+            # Draft TARGET_VERIFY is an 8-token (DFlash2) or 16-token (DFlash1)
+            # block. Triton's SM70 FP8 extend kernel assigns one program per
+            # head and serializes the 2K window (~10 ms/layer). 1Cat's paged
+            # XQA kernel supports this H128 GQA layout. DFlash2 is
+            # bidirectional: smallq seq_lens must be prefix+block, not the
+            # causal prefix+i+1 decode clip. Keep an escape hatch for A/B
+            # testing and fall back cleanly when XQA is unavailable.
             draft_xqa = (
-                os.environ.get("SGLANG_V100_DFLASH_DRAFT_XQA", "1").strip().lower()
+                os.environ.get(
+                    "SGLANG_V100_DFLASH_DRAFT_XQA",
+                    "0" if self._draft_bidirectional_smallq else "1",
+                )
+                .strip()
+                .lower()
             )
             if draft_xqa in ("0", "false", "off", "no"):
                 return False
@@ -578,6 +641,7 @@ class FlashAttnV100Backend(AttentionBackend):
         page_table_buf: Optional[torch.Tensor] = None,
         swa_page_table_buf: Optional[torch.Tensor] = None,
         build_smallq: bool = False,
+        bidirectional_smallq: bool = False,
     ) -> FlashAttnV100ExtendMetadata:
         """Gather page indices for each sequence and pack into a page table.
 
@@ -679,9 +743,16 @@ class FlashAttnV100Backend(AttentionBackend):
             token_indices = torch.arange(
                 total_query_tokens, dtype=torch.int32, device=self.device
             )
-            smallq_seq_lens = (
-                repeated_prefix_lens + token_indices - repeated_query_starts + 1
-            ).contiguous()
+            if bidirectional_smallq:
+                smallq_seq_lens = _native_smallq_seq_lens(
+                    extend_prefix_lens.to(torch.int32),
+                    query_lens_i32,
+                    bidirectional=True,
+                )
+            else:
+                smallq_seq_lens = (
+                    repeated_prefix_lens + token_indices - repeated_query_starts + 1
+                ).contiguous()
             smallq_active_num_partitions = torch.tensor(
                 [max(1, (max_seq_len + 1023) // 1024)],
                 dtype=torch.int32,
@@ -729,7 +800,7 @@ class FlashAttnV100Backend(AttentionBackend):
             extend_seq_lens = forward_batch.extend_seq_lens
             seq_lens = forward_batch.seq_lens
 
-        causal = True
+        causal = not self._draft_bidirectional_smallq
         md = self._build_extend_metadata(
             forward_batch.req_pool_indices,
             seq_lens,
@@ -737,6 +808,7 @@ class FlashAttnV100Backend(AttentionBackend):
             prefix_lens,
             causal=causal,
             build_smallq=self._uses_native_linear_verify(mode),
+            bidirectional_smallq=self._draft_bidirectional_smallq,
         )
         self.forward_metadata = md
         if self._uses_sm70_fp8_kv and self._uses_native_linear_verify(mode):
@@ -944,7 +1016,7 @@ class FlashAttnV100Backend(AttentionBackend):
         prefix_lens: torch.Tensor,
         draft_token_num: int,
     ):
-        """Refresh fixed buffers for a top-k=1 linear causal verify block."""
+        """Refresh fixed buffers for a top-k=1 linear verify block."""
         prefix_lens_b = prefix_lens[:bs].to(torch.int32)
         seq_lens_b = prefix_lens_b + draft_token_num
         max_len = int(seq_lens_b.max().item()) if bs > 0 else 0
@@ -1000,17 +1072,15 @@ class FlashAttnV100Backend(AttentionBackend):
             draft_token_num,
             output_size=num_smallq_rows,
         )
-        smallq_offsets = (
-            torch.arange(
-                draft_token_num,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            .add_(1)
-            .repeat(bs)
+        query_lens = torch.full(
+            (bs,), draft_token_num, dtype=torch.int32, device=self.device
         )
         self._cg_smallq_seq_lens[:num_smallq_rows].copy_(
-            repeated_prefix_lens + smallq_offsets
+            _native_smallq_seq_lens(
+                prefix_lens_b,
+                query_lens,
+                bidirectional=self._draft_bidirectional_smallq,
+            )
         )
         self._cg_smallq_active_num_partitions.fill_(max(1, (max_len + 1023) // 1024))
         self.forward_metadata = FlashAttnV100ExtendMetadata(
@@ -1018,7 +1088,7 @@ class FlashAttnV100Backend(AttentionBackend):
             seq_lens=self._cg_seq_lens[:bs],
             query_start_loc=self._cg_query_start_loc[: bs + 1],
             prefix_kv_lens=self._cg_prefix_kv_lens[:bs],
-            causal=True,
+            causal=not self._draft_bidirectional_smallq,
             swa_page_table=(
                 self._cg_swa_page_table[:bs]
                 if self._cg_swa_page_table is not None
@@ -1351,11 +1421,8 @@ class FlashAttnV100Backend(AttentionBackend):
         )
         if use_smallq_decode:
             fp8_kv = k_cache.dtype == torch.float8_e4m3fn
-            sliding_window_size = (
-                int(layer.sliding_window_size)
-                if layer.sliding_window_size is not None
-                and layer.sliding_window_size >= 0
-                else -1
+            causal, sliding_window_size = _get_native_paged_attention_params(
+                layer, md.causal
             )
             smallq_page_table = md.smallq_page_table
             if verify_page_table is not None:
@@ -1391,10 +1458,15 @@ class FlashAttnV100Backend(AttentionBackend):
                     kv_cache_dtype="fp8_e4m3" if fp8_kv else "auto",
                     k_scale=(layer.k_scale_float if layer.k_scale is not None else 1.0),
                     v_scale=(layer.v_scale_float if layer.v_scale is not None else 1.0),
-                    window_size=(
-                        (sliding_window_size, 0)
-                        if sliding_window_size >= 0
-                        else (-1, -1)
+                    window_size=_native_paged_window_size(
+                        # XQA decode places each row at seq_len-1. DFlash2
+                        # look-ahead is expressed by full-block seq_lens; a
+                        # nonzero right window would read past the KV cache
+                        # and NaN the draft hidden states on SM70.
+                        True
+                        if self._draft_bidirectional_smallq
+                        else causal,
+                        sliding_window_size,
                     ),
                     max_seq_len_hint=max(1, md.smallq_max_seq_len),
                     workspace_seq_capacity_hint=self.max_context_len,

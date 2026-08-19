@@ -303,6 +303,48 @@ Across the complete 1K-to-25K sweep, TP4 is 1.81x faster for prefill and
 1.44x faster for decode by geometric mean. See the
 [full 13-point benchmark](benchmark/qwen38_27b_fp8_dspark_tp_scaling_20260815/README.md).
 
+### Qwen3.8-27B BF16 with DFlash2
+
+Same `--speculative-algorithm DFLASH` flag as Qwen3.6. The
+`z-lab/Qwen3.8-27B-DFlash2` checkpoint sets `architectures=["DFlash2DraftModel"]`
+plus grouped-conv and selector fields, so the worker switches itself. Keep
+Qwen3.6 DFlash1 on GPUs 0-3 if it is already serving.
+
+The deploy helper is `scripts/sglang-serve-Qwen3.8-27B-DFlash2.sh` (GPUs 8-11,
+port 31246). A condensed command:
+
+```bash
+FLASHINFER_DISABLE_VERSION_CHECK=1 \
+NCCL_P2P_LEVEL=NVL \
+SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage \
+SGLANG_MAMBA_CONV_DTYPE=float16 \
+SGLANG_MAMBA_SSM_DTYPE=float16 \
+SGLANG_ENABLE_SPEC_V2=1 \
+SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 \
+CUDA_VISIBLE_DEVICES=8,9,10,11 \
+sglang serve \
+  --trust-remote-code \
+  --model-path /mnt/nvme/13-AIModel/Qwen3.8-27B \
+  --dtype float16 \
+  --attention-backend flash_attn_v100 \
+  --tensor-parallel-size 4 \
+  --host 0.0.0.0 \
+  --port 31246 \
+  --mem-fraction-static 0.70 \
+  --context-length 8192 \
+  --max-running-requests 1 \
+  --chunked-prefill-size 4096 \
+  --mamba-full-memory-ratio 0.1 \
+  --mamba-scheduler-strategy extra_buffer \
+  --cuda-graph-max-bs 1 \
+  --cuda-graph-bs 1 \
+  --speculative-algorithm DFLASH \
+  --speculative-draft-model-path /mnt/nvme/13-AIModel/Qwen3.8-27B-DFlash2_z-lab \
+  --speculative-dflash-block-size 8 \
+  --speculative-draft-model-quantization unquant \
+  --reasoning-parser qwen3
+```
+
 ### Qwen3.6-27B-FP8 with DFlash
 
 ```bash

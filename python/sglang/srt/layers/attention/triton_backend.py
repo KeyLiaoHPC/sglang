@@ -1115,8 +1115,12 @@ class TritonAttnBackend(AttentionBackend):
             k.contiguous(),
             v.contiguous(),
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.token_to_kv_pool.get_key_buffer(layer.layer_id),
-            self.token_to_kv_pool.get_value_buffer(layer.layer_id),
+            _flatten_paged_kv_cache(
+                self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+            ),
+            _flatten_paged_kv_cache(
+                self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            ),
             self.forward_metadata.qo_indptr,
             kv_indptr,
             kv_indices,
@@ -1250,8 +1254,12 @@ class TritonAttnBackend(AttentionBackend):
         self.extend_attention_fwd_unified(
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-            self.token_to_kv_pool.get_key_buffer(layer.layer_id),
-            self.token_to_kv_pool.get_value_buffer(layer.layer_id),
+            _flatten_paged_kv_cache(
+                self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+            ),
+            _flatten_paged_kv_cache(
+                self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            ),
             k_descale,
             v_descale,
             self.forward_metadata.qo_indptr,

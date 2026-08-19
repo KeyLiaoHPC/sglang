@@ -551,16 +551,19 @@ def _fwd_kernel(
         + cur_head * stride_oh
         + offs_dv[None, :]
     )
+    # All-masked rows leave deno=0 (prefix skipped and extend fully masked).
+    # 0/0 is NaN and poisons DFlash2 bidirectional SWA on SM70.
+    inv_deno = 1.0 / tl.where(deno > 0, deno, 1.0)
     if STORE_TRANSPOSE:
         tl.store(
             O_Extend + offs_o.T,
-            (acc / deno[:, None]).T,
+            (acc * inv_deno[:, None]).T,
             mask=(mask_m[:, None] & mask_dv[None, :]).T,
         )
     else:
         tl.store(
             O_Extend + offs_o,
-            acc / deno[:, None],
+            acc * inv_deno[:, None],
             mask=mask_m[:, None] & mask_dv[None, :],
         )
 
@@ -608,6 +611,10 @@ def extend_attention_fwd(
     sm_scale = sm_scale or 1.0 / (Lq**0.5)
     batch_size, head_num = qo_indptr.shape[0] - 1, q_extend.shape[1]
     kv_group_num = q_extend.shape[1] // k_extend.shape[1]
+    if k_buffer.ndim == 4:
+        k_buffer = k_buffer.view(-1, k_buffer.shape[-2], k_buffer.shape[-1])
+    if v_buffer.ndim == 4:
+        v_buffer = v_buffer.view(-1, v_buffer.shape[-2], v_buffer.shape[-1])
 
     USE_CUSTOM_MASK = custom_mask is not None
     # Skip custom mask for prefix part
@@ -973,9 +980,10 @@ def _fwd_kernel_unified(
         + cur_head * stride_oh
         + offs_dv[None, :]
     )
+    inv_deno = 1.0 / tl.where(deno > 0, deno, 1.0)
     tl.store(
         O + offs_o,
-        acc / deno[:, None] * v_scale,
+        acc * inv_deno[:, None] * v_scale,
         mask=mask_m[:, None] & mask_dv[None, :],
     )
 
@@ -1035,6 +1043,10 @@ def extend_attention_fwd_unified(
 
     sm_scale = sm_scale or 1.0 / (Lq**0.5)
     batch_size, head_num = qo_indptr.shape[0] - 1, q.shape[1]
+    if k_buffer.ndim == 4:
+        k_buffer = k_buffer.view(-1, k_buffer.shape[-2], k_buffer.shape[-1])
+    if v_buffer.ndim == 4:
+        v_buffer = v_buffer.view(-1, v_buffer.shape[-2], v_buffer.shape[-1])
     kv_group_num = q.shape[1] // k_buffer.shape[1]
 
     USE_CUSTOM_MASK = custom_mask is not None
