@@ -2,7 +2,7 @@
 
 Forked from haohervchb/sglang-V100. I added DFlash2 support for Qwen3.8-27B, taking Z-Lab's Qwen3.8-27B-DFlash as the draft model. More optimization and verifications are on progress.
 
-With BF16 weights and 4xV100 SXM3 on DGX-2 and HPCX-2.25.1/CUDA-12.8, est. 3000t/s prefill and 50 to 100t/s (avg. 70t/s) generation at ~40K total tokens. 
+With BF16 weights and 4xV100 SXM3 on DGX-2 and HPCX-2.25.1/CUDA-12.8, est. 3000t/s prefill and 50 to 100t/s (avg. 70t/s) generation for a single request at around 50K tokens. I suggest starting from 2 parallel requests at 262144 context.
 
 Please change the content according to your own environment before testing, and take it AS-IS. See original README for installation and more info.
 
