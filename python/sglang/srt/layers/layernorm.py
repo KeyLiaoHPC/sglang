@@ -117,6 +117,8 @@ if _is_cuda:
         from sglang.jit_kernel.rmsnorm_hf import rmsnorm_hf as _jit_rmsnorm_hf
 
         _jit_rmsnorm_hf_available = True
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (7, 0):
+            _jit_rmsnorm_hf_available = False
     except ImportError:
 
         def is_supported_rmsnorm_hf_hidden_size(d: int) -> bool:

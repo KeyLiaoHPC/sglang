@@ -41,8 +41,14 @@ class Qwen25Detector(BaseFormatDetector):
         self._normal_text_buffer = ""  # Buffer for handling partial end tokens
 
     def has_tool_call(self, text: str) -> bool:
-        """Check if the text contains a Qwen 2.5 format tool call."""
-        return self.bot_token in text
+        """Check if the text contains a Qwen tool-call block.
+
+        ``bot_token`` is ``<tool_call>\\n``, but models often emit ``<tool_call>``
+        without that newline (or jump straight into XML ``<function=``). Require
+        only the tag so ``_process_tool_calls`` can try this parser and, if JSON
+        parse yields nothing, fall back instead of treating the turn as finished.
+        """
+        return "<tool_call>" in text
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """

@@ -29,6 +29,8 @@ import uuid
 from functools import cached_property
 from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
+import torch
+
 from sglang.jit_kernel.kv_canary.consts import RealKvHashMode
 from sglang.srt.arg_groups.argparse_actions import (
     DeprecatedAction,
@@ -165,6 +167,7 @@ ATTENTION_BACKEND_CHOICES = [
     "flex_attention",
     "dsa",
     "nsa",  # Deprecated alias for "dsa"
+    "qsa",
     "dsv4",
     "compressed",  # Deprecated alias for "dsv4"
     # NVIDIA specific
@@ -707,6 +710,9 @@ class ServerArgs:
     offload_num_in_group: int = 1
     offload_prefetch_step: int = 1
     offload_mode: str = "cpu"
+    # Offload Qwen4 PLE n-gram embedding weights to CPU pinned memory.
+    # None = auto (enabled for BF16/FP16 Qwen4-Exp on CUDA).
+    ple_offload_embedding: Optional[bool] = None
 
     # Scoring configuration
     # Enable Multi-Item Scoring optimization. Combines query and multiple items
@@ -978,6 +984,7 @@ class ServerArgs:
 
         # Handle Hicache settings.
         self._handle_hicache()
+        self._handle_offload_compatibility()
 
         # Handle data parallelism.
         self._handle_data_parallelism()
@@ -2460,6 +2467,7 @@ class ServerArgs:
             "Qwen3_5MoeForConditionalGeneration",
             "InternS2PreviewForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
+            "Qwen4ExpForConditionalGeneration",
         ]:
             if is_sm100_supported():
                 quant_method = get_quantization_config(hf_config)
@@ -2488,6 +2496,7 @@ class ServerArgs:
                 "Qwen3_5MoeForConditionalGeneration",
                 "InternS2PreviewForConditionalGeneration",
                 "Qwen3_5ForConditionalGeneration",
+                "Qwen4ExpForConditionalGeneration",
             ]:
                 sm100_default_attn_backend = "triton"
                 if is_sm100_supported():
@@ -2513,6 +2522,8 @@ class ServerArgs:
                     support_mamba_cache_extra_buffer=True,
                     sm100_default_attention_backend=sm100_default_attn_backend,
                 )
+            if model_arch == "Qwen4ExpForConditionalGeneration":
+                self._apply_qwen4_exp_overrides(hf_config)
 
         elif model_arch == "MiniCPMV4_6ForConditionalGeneration":
             # 4.6 wraps a Qwen3.5 hybrid GDN backbone, so it needs the same
@@ -2621,6 +2632,7 @@ class ServerArgs:
                 "Qwen3_5MoeForConditionalGeneration",
                 "InternS2PreviewForConditionalGeneration",
                 "Qwen3_5ForConditionalGeneration",
+                "Qwen4ExpForConditionalGeneration",
             ]
             and (is_sm90_supported() or is_sm100_supported())
             and self.tp_size > 1
@@ -3738,6 +3750,55 @@ class ServerArgs:
         if io_changed:
             self._resolve_layout_io_compatibility()
 
+    def _handle_offload_compatibility(self):
+        if self.ple_offload_embedding and (
+            self.cpu_offload_gb > 0 or self.offload_group_size > 0
+        ):
+            raise ValueError(
+                "--ple-offload-embedding cannot be combined with "
+                "--cpu-offload-gb or --offload-group-size: generic layer offload "
+                "would stage the pinned PLE embedding back to the device."
+            )
+
+    def _apply_qwen4_exp_overrides(self, hf_config):
+        """Qwen4-Exp keeps the MoE config under ``text_config``; every layer is
+        sparse, so a dense-MLP TP size of 1 only stalls the DP MoE path.
+
+        Compressed QSA additionally pins page_size=64 (overriding the hybrid
+        family's triton default of 1, last-writer-wins): its compressed cache is
+        addressed as ``full_slot // compress_ratio`` (the DSV4 scheme), which
+        requires page-aligned full-KV allocation with the page a multiple of the
+        compress ratio, and page-granular prefix sharing so shared pages share
+        their compressed slots.
+        """
+        if self.ple_offload_embedding is None:
+            # V100 has no BF16 tensor cores and runs FP16; without including
+            # float16 here the 102GB PLE table would stay on device.
+            self.ple_offload_embedding = is_cuda() and self.get_model_config().dtype in (
+                torch.bfloat16,
+                torch.float16,
+            )
+
+        text_config = getattr(hf_config, "text_config", hf_config)
+        if (
+            getattr(text_config, "num_experts", None) is not None
+            and self.moe_dense_tp_size == 1
+        ):
+            self.moe_dense_tp_size = None
+
+        from sglang.srt.layers.attention.qsa.config import (
+            QSA_VARIANT_COMPRESSED,
+            parse_qsa_profile,
+        )
+
+        profile = parse_qsa_profile(hf_config)
+        if profile is not None and profile.variant == QSA_VARIANT_COMPRESSED:
+            self.page_size = 64
+            logger.info(
+                "Setting page size to 64 for compressed QSA "
+                "(full//ratio compressed addressing)."
+            )
+
     def _resolve_layout_io_compatibility(self):
         if (
             self.hicache_mem_layout == "page_first_direct"
@@ -3959,6 +4020,7 @@ class ServerArgs:
             "Qwen3VLMoeForConditionalGeneration",
             "Qwen3_5ForConditionalGeneration",
             "Qwen3_5MoeForConditionalGeneration",
+            "Qwen4ExpForConditionalGeneration",
             "InternS2PreviewForConditionalGeneration",
             "Qwen3OmniMoeForConditionalGeneration",
             "Qwen2AudioForConditionalGeneration",
@@ -6351,6 +6413,14 @@ class ServerArgs:
             type=str,
             default=ServerArgs.offload_mode,
             help="Mode of offloading.",
+        )
+        parser.add_argument(
+            "--ple-offload-embedding",
+            action=argparse.BooleanOptionalAction,
+            default=ServerArgs.ple_offload_embedding,
+            help="Offload Qwen4 PLE n-gram embedding weights to CPU pinned "
+            "memory. Enabled by default for BF16/FP16 Qwen4-Exp on CUDA; use "
+            "--no-ple-offload-embedding to disable.",
         )
 
         # Args for multi-item-scoring

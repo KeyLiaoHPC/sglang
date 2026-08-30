@@ -40,6 +40,9 @@ class DraftBackendFactory:
         if self.speculative_num_steps == 1:
             return None
 
+        if self._is_qwen_qsa_draft_model():
+            return self._create_qwen_qsa_decode_backend()
+
         backend_map = {
             "flashinfer": self._create_flashinfer_decode_backend,
             "triton": self._create_triton_decode_backend,
@@ -72,6 +75,22 @@ class DraftBackendFactory:
         )
 
     def create_draft_extend_backend(self):
+        if self._is_qwen_qsa_draft_model():
+            from sglang.srt.layers.attention.qsa.config import (
+                QSA_VARIANT_COMPRESSED,
+                parse_qsa_profile,
+            )
+
+            profile = parse_qsa_profile(self.draft_model_runner.model_config.hf_config)
+            if profile is not None and profile.variant != QSA_VARIANT_COMPRESSED:
+                # Tokenwise QSA has no graph-stable indexer metadata; keep
+                # the intentional eager draft-extend path and never fall
+                # back to a dense backend.
+                return None
+            # Compressed QSA draft-extend uses the draft model runner's own
+            # (QSA-wrapped hybrid) backend.
+            return self.draft_model_runner.attn_backend
+
         backend_map = {
             "flashinfer": self._create_flashinfer_prefill_backend,
             "triton": self._create_triton_prefill_backend,
@@ -105,6 +124,26 @@ class DraftBackendFactory:
             backend_map,
             "EAGLE is not supported in attention backend {backend_type}",
         )
+
+    def _is_qwen_qsa_draft_model(self) -> bool:
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        return is_qwen_qsa(self.draft_model_runner.model_config.hf_config)
+
+    def _create_qwen_qsa_decode_backend(self):
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseMultiStepDraftBackend,
+        )
+
+        backend = QwenSparseMultiStepDraftBackend(
+            self.draft_model_runner, self.topk, self.speculative_num_steps
+        )
+        backend.prefill_attention_backend_str = "qsa"
+        backend.decode_attention_backend_str = "qsa"
+        for child in backend.attn_backends:
+            child.prefill_attention_backend_str = "qsa"
+            child.decode_attention_backend_str = "qsa"
+        return backend
 
     def _create_dsa_decode_backend(self):
         from sglang.srt.layers.attention.dsa_backend import (

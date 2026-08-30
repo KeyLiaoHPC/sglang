@@ -4,7 +4,12 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.jit_kernel.utils import cache_once, load_jit, make_cpp_args
+from sglang.jit_kernel.utils import (
+    cache_once,
+    load_jit,
+    make_cpp_args,
+    tvm_ffi_jit_supported,
+)
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -29,6 +34,8 @@ def clamp_position_cuda(seq_lens: torch.Tensor) -> torch.Tensor:
 
     Supported dtypes: torch.int32, torch.int64.
     """
+    if not tvm_ffi_jit_supported():
+        return torch.clamp(seq_lens - 1, min=0).to(torch.int64)
     dst = torch.empty_like(seq_lens)
     module = _jit_clamp_position_module(seq_lens.dtype)
     module.clamp_position(dst, seq_lens)

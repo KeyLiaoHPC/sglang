@@ -13,12 +13,14 @@
 # ==============================================================================
 """A controller that dispatches requests to multiple data parallel workers."""
 
+import array
 import faulthandler
 import logging
 import multiprocessing as mp
 import signal
 import threading
 import time
+import zlib
 from enum import Enum, auto
 from typing import Callable, List, Optional
 
@@ -601,8 +603,45 @@ class DataParallelController:
             return True
         return False
 
+    def _sticky_prefix_dp_rank(self, req) -> Optional[int]:
+        """Pin a conversation to one DP rank so radix prefix hits stay local.
+
+        Round-robin on DP attention sends turn 2 to the other rank's empty
+        tree and forces a full EXTEND. Hash extra_key / first page of
+        input_ids so shared prefixes land on the same worker; distinct
+        prefixes still spread across ranks.
+        """
+        n_workers = len(self.workers)
+        if n_workers <= 1:
+            return None
+        extra = getattr(req, "extra_key", None)
+        if extra:
+            key = extra.encode() if isinstance(extra, str) else repr(extra).encode()
+        else:
+            ids = getattr(req, "input_ids", None)
+            if not ids:
+                return None
+            page_size = int(getattr(self.server_args, "page_size", None) or 64)
+            n = min(len(ids), page_size)
+            if n <= 0:
+                return None
+            if hasattr(ids, "tobytes"):
+                key = ids[:n].tobytes()
+            else:
+                key = array.array("I", (int(t) & 0xFFFFFFFF for t in list(ids)[:n])).tobytes()
+        rank = zlib.crc32(key) % n_workers
+        if not self.status[rank]:
+            return None
+        return rank
+
     def round_robin_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
+            return
+
+        sticky = self._sticky_prefix_dp_rank(req)
+        if sticky is not None:
+            logger.debug(f"Sticky prefix route to DP rank {sticky}")
+            self.workers[sticky].send_pyobj(req)
             return
 
         while True:

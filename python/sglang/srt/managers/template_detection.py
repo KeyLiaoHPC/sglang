@@ -19,6 +19,7 @@ parser from chat templates and tokenizer vocabularies.
 """
 
 import logging
+import os
 import re
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
@@ -251,6 +252,17 @@ def _is_qwen3(ctx):
     )
 
 
+def _is_qwen_xml_tool_call(ctx):
+    # Qwen 3.5 / 3.6 / 3.8 native XML (froggeric default, Qwen3-Coder):
+    # `<tool_call>\n<function=name>\n<parameter=k>\n...`
+    # Must not match MiniCPM (`<function name=` / `<param name=`).
+    return (
+        ctx.has_text("<function=")
+        and ctx.has_text("<parameter=")
+        and ctx.has_text("<tool_call>")
+    )
+
+
 def _is_deepseek_v3(ctx):
     return ctx.reasoning_config == ReasoningToggleConfig(
         toggle_param="thinking", default_enabled=False
@@ -315,6 +327,9 @@ TOOL_CALL_PARSER_RULES = (
         name="xml_kv_tool_call", value="glm45", predicate=_is_xml_kv_tool_call
     ),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
+    DetectionRule(
+        name="qwen3_xml", value="qwen3_coder", predicate=_is_qwen_xml_tool_call
+    ),
     DetectionRule(name="qwen", value="qwen", predicate=_is_qwen3),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
     DetectionRule(name="deepseek_r1", value="deepseekv3", predicate=_is_deepseek_r1),
@@ -407,6 +422,26 @@ def detect_reasoning_parser(
     return match_rules(ctx, REASONING_PARSER_RULES, "reasoning parser")
 
 
+def _load_detection_template(server_args, tokenizer) -> Optional[str]:
+    """Prefer ``--chat-template`` jinja over the tokenizer's bundled template."""
+    chat_template = getattr(server_args, "chat_template", None)
+    if (
+        isinstance(chat_template, str)
+        and chat_template.endswith(".jinja")
+        and os.path.isfile(chat_template)
+    ):
+        try:
+            with open(chat_template, "r", encoding="utf-8") as f:
+                return f.read()
+        except OSError as e:
+            logger.warning(
+                "Failed to read --chat-template %s for auto parser detection: %s",
+                chat_template,
+                e,
+            )
+    return getattr(tokenizer, "chat_template", None)
+
+
 def detect_tool_call_parser(
     template: Optional[str],
     tokenizer,
@@ -463,7 +498,7 @@ def resolve_auto_parsers(server_args) -> None:
             server_args.model_path,
             trust_remote_code=server_args.trust_remote_code,
         )
-        template = getattr(tokenizer, "chat_template", None)
+        template = _load_detection_template(server_args, tokenizer)
     except Exception as e:
         logger.warning(f"Failed to load tokenizer for auto-detection: {e}")
         if needs_reasoning:

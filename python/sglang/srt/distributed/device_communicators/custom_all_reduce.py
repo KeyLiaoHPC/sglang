@@ -359,10 +359,11 @@ def dispatch_custom_allreduce(
         )
 
         if can_use_custom_all_reduce_v2(group=group, device=device):
-            logger.debug("[AR] Using CustomAllReduceV2 (JIT-compiled)")
+            logger.info("[AR] Using CustomAllReduceV2 (JIT-compiled)")
             return CustomAllReduceV2
 
     if _is_cuda or _is_musa:
+        logger.info("[AR] Using legacy CustomAllreduce (1stage/2stage)")
         return CustomAllreduce
 
     assert _is_hip

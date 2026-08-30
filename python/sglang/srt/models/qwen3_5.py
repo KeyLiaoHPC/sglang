@@ -189,6 +189,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # `weight_scale_inv` / `weight_scale` / `input_scale` if present.
         self._bind_packed_weight_loaders(self.in_proj_qkvz)
         self._bind_packed_weight_loaders(self.in_proj_ba)
+        self._fused_in_proj_weight: Optional[torch.Tensor] = None
+        self._fused_in_proj_qkvz_width = 0
 
         # Conv1d weight loader setup
         query_key_settings = (self.key_dim, 0, False)
@@ -430,6 +432,15 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         return query, key, value, z, b, a
 
+    def finalize_fused_in_proj(self) -> None:
+        """Hook for Qwen4-Exp to merge in_proj_qkvz + in_proj_ba.
+
+        The upstream BF16 fused GEMM path is not present on this fork
+        (no bf16_gemm_dispatch / runtime_context.get_lora). Keep the
+        method so Qwen4 load_weights can call it; fusion is a no-op.
+        """
+        return
+
     def _forward_input_proj(self, hidden_states: torch.Tensor):
         if (
             _is_cpu
@@ -473,7 +484,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         if (
-            self.num_v_heads // self.num_k_heads in [1, 2, 4]
+            self.num_v_heads // self.num_k_heads in [1, 2, 3, 4]
             and not _is_cpu
             and not _is_npu
         ):
@@ -559,9 +570,13 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             config, layer_id, linear_attn_quant_config, alt_stream, prefix
         )
 
-        # NOTE: Determine the MLP type based on the model type
-        # Qwen3.5 use all layers for MLP / Qwen3.5-MoE use sparse MoE blocks
-        if config.model_type == "qwen3_5_moe_text":
+        # NOTE: Qwen3.5 still keys off model_type so existing dense/MoE
+        # defaults stay frozen. Qwen4-Exp reuses these layers with
+        # model_type qwen4_exp_text and selects MoE via num_experts.
+        if config.model_type == "qwen3_5_moe_text" or (
+            config.model_type == "qwen4_exp_text"
+            and getattr(config, "num_experts", None)
+        ):
             self.mlp = Qwen2MoeSparseMoeBlock(
                 layer_id=layer_id,
                 config=config,
@@ -574,7 +589,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             is_layer_sparse = True
             is_previous_layer_sparse = True
             is_next_layer_sparse = True
-        elif config.model_type == "qwen3_5_text":
+        elif config.model_type in ("qwen3_5_text", "qwen4_exp_text"):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -761,8 +776,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             prefix=f"{prefix}.attn",
         )
 
-        # Dense MLP for non-MoE variant
-        if config.model_type == "qwen3_5_text":
+        # Dense MLP for the variant without routed experts. Qwen3.5 still
+        # keys off model_type; Qwen4-Exp (qwen4_exp_text) uses num_experts.
+        if config.model_type == "qwen3_5_text" or (
+            config.model_type == "qwen4_exp_text"
+            and not getattr(config, "num_experts", None)
+        ):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -773,7 +792,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             is_layer_sparse = False
             is_previous_layer_sparse = False
             is_next_layer_sparse = False
-        elif config.model_type == "qwen3_5_moe_text":
+        elif config.model_type == "qwen3_5_moe_text" or (
+            config.model_type == "qwen4_exp_text"
+            and getattr(config, "num_experts", None)
+        ):
             self.mlp = Qwen2MoeSparseMoeBlock(
                 layer_id=layer_id,
                 config=config,
@@ -885,6 +907,28 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         )
         return q, k, v, gate
 
+    def _prepare_qkv_gate(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Project and rotate Q/K/V (+ the attention output gate)."""
+        if (
+            not _is_npu
+            or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+            or not self.attn_output_gate
+        ):
+            return self.forward_prepare_native(
+                positions=positions,
+                hidden_states=hidden_states,
+            )
+        return self.forward_prepare_npu(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+        )
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -892,21 +936,11 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """Full attention forward pass."""
-        if (
-            not _is_npu
-            or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
-            or not self.attn_output_gate
-        ):
-            q, k, v, gate = self.forward_prepare_native(
-                positions=positions,
-                hidden_states=hidden_states,
-            )
-        else:
-            q, k, v, gate = self.forward_prepare_npu(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
-            )
+        q, k, v, gate = self._prepare_qkv_gate(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+        )
 
         attn_output = self.attn(q, k, v, forward_batch)
 
@@ -984,6 +1018,8 @@ ALL_DECODER_LAYER_TYPES = {
 
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
+
+    decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
@@ -1066,20 +1102,12 @@ class Qwen3_5ForCausalLM(nn.Module):
         alt_stream = torch.cuda.Stream() if _is_cuda else None
 
         # Embedding layer
-        if self.pp_group.is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(
-                config.vocab_size,
-                config.hidden_size,
-                org_num_embeddings=config.vocab_size,
-                enable_tp=not is_dp_attention_enabled(),
-            )
-        else:
-            self.embed_tokens = PPMissingLayer()
+        self.embed_tokens = self._build_embed_tokens(config)
 
         # Decoder layers
         def get_layer(idx: int, prefix: str):
             layer_type = config.layers_block_type[idx]
-            layer_class = ALL_DECODER_LAYER_TYPES[layer_type]
+            layer_class = self.decoder_layer_types[layer_type]
             if layer_type == "attention":
                 prefix = add_prefix("self_attn", prefix)
             else:
@@ -1108,6 +1136,18 @@ class Qwen3_5ForCausalLM(nn.Module):
             self.norm = PPMissingLayer()
 
         self.layers_to_capture = []
+
+    def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
+        """How this architecture shards its embedding. Qwen3.5 replicates it
+        under DP attention; a model reusing this backbone may shard instead."""
+        if not self.pp_group.is_first_rank:
+            return PPMissingLayer()
+        return VocabParallelEmbedding(
+            config.vocab_size,
+            config.hidden_size,
+            org_num_embeddings=config.vocab_size,
+            enable_tp=not is_dp_attention_enabled(),
+        )
 
     def get_input_embeddings(self):
         return self.embed_tokens

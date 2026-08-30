@@ -10,6 +10,7 @@ from sglang.jit_kernel.utils import (
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
+    tvm_ffi_jit_supported,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -202,6 +203,43 @@ def apply_rope_with_cos_sin_cache_inplace(
         fused_args: Optional arguments for fused RoPE + KV cache store. If None,
             only RoPE will be applied inplace without touching kv cache.
     """
+    if not tvm_ffi_jit_supported():
+        try:
+            from sgl_kernel import apply_rope_with_cos_sin_cache_inplace as _sgl_rope
+
+            _sgl_rope(
+                positions=positions,
+                query=q,
+                key=k,
+                headsize=q.size(-1),
+                cos_sin_cache=cos_sin_cache,
+                is_neox=is_neox,
+            )
+            return
+        except Exception:
+            rope_dim = rope_dim or int(cos_sin_cache.size(-1))
+            half = rope_dim // 2
+            cache = cos_sin_cache[positions.long()]
+            cos = cache[..., :half].to(dtype=q.dtype).unsqueeze(-2)
+            sin = cache[..., half:].to(dtype=q.dtype).unsqueeze(-2)
+
+            def _rot(x: torch.Tensor) -> torch.Tensor:
+                x_rope, x_pass = x[..., :rope_dim], x[..., rope_dim:]
+                if is_neox:
+                    x1, x2 = x_rope[..., :half], x_rope[..., half:]
+                    rotated = torch.cat((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+                else:
+                    even, odd = x_rope[..., 0::2], x_rope[..., 1::2]
+                    rotated = torch.stack(
+                        (even * cos - odd * sin, even * sin + odd * cos), dim=-1
+                    ).flatten(-2)
+                if x_pass.shape[-1]:
+                    return torch.cat((rotated, x_pass), dim=-1)
+                return rotated
+
+            q.copy_(_rot(q))
+            k.copy_(_rot(k))
+            return
     if fused_args is not None:
         apply_rope_inplace_with_kvcache(
             q,

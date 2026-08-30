@@ -69,6 +69,100 @@ except ImportError:
     flashinfer_cutlass_fused_moe = None
 
 
+# Qwen4-Exp TP4 decode tactics measured on B300 (sm103). Unlisted (m, n, k)
+# keep the existing linear path. Only armed on SM100+ via the env flag.
+_FLASHINFER_PR4266_TUNED_TACTICS = {
+    (1, 320, 2560): (64, 8, 4, 11),
+    (1, 512, 2560): (64, 8, 4, 11),
+    (1, 640, 2560): (64, 8, 4, 10),
+    (1, 2560, 1536): (64, 8, 2, 6),
+    (1, 2560, 2560): (64, 8, 2, 6),
+    (1, 3584, 2560): (64, 8, 2, 6),
+    (1, 4096, 2560): (64, 8, 2, 6),
+    (1, 4120, 2560): (64, 8, 2, 6),
+    (2, 320, 2560): (64, 8, 4, 10),
+    (2, 512, 2560): (64, 8, 4, 11),
+    (2, 640, 2560): (64, 8, 4, 11),
+    (2, 2560, 1536): (64, 8, 2, 6),
+    (2, 2560, 2560): (64, 8, 2, 6),
+    (2, 3584, 2560): (64, 8, 2, 6),
+    (2, 4096, 2560): (64, 8, 2, 6),
+    (2, 4120, 2560): (64, 8, 2, 6),
+    (3, 320, 2560): (64, 8, 4, 10),
+    (3, 512, 2560): (64, 8, 4, 10),
+    (3, 640, 2560): (64, 8, 4, 10),
+    (3, 2560, 1536): (64, 8, 2, 6),
+    (3, 2560, 2560): (64, 8, 2, 6),
+    (3, 3584, 2560): (64, 8, 2, 6),
+    (3, 4096, 2560): (64, 8, 2, 6),
+    (3, 4120, 2560): (64, 8, 2, 6),
+    (4, 320, 2560): (64, 8, 4, 12),
+    (4, 512, 2560): (64, 8, 4, 10),
+    (4, 640, 2560): (64, 8, 4, 11),
+    (4, 2560, 1536): (64, 8, 2, 6),
+    (4, 2560, 2560): (64, 8, 2, 6),
+    (4, 3584, 2560): (64, 8, 2, 6),
+    (4, 4096, 2560): (64, 8, 2, 6),
+    (4, 4120, 2560): (64, 8, 2, 6),
+    (8, 320, 2560): (64, 8, 4, 11),
+    (8, 512, 2560): (64, 8, 4, 10),
+    (8, 640, 2560): (64, 8, 4, 11),
+    (8, 2560, 1536): (64, 8, 2, 10),
+    (8, 2560, 2560): (64, 8, 2, 6),
+    (8, 3584, 2560): (64, 8, 2, 6),
+    (8, 4096, 2560): (64, 8, 2, 6),
+    (8, 4120, 2560): (64, 8, 2, 6),
+}
+_flashinfer_pr4266_run_splitk_dense = None
+_flashinfer_pr4266_splitk_tactic = None
+_enable_bf16_splitk_gemm = False
+_bf16_splitk_init_done = False
+_logged_bf16_gemm_shapes = set()
+
+
+def use_flashinfer_pr4266_bf16_gemm(m: int, n: int, k: int) -> bool:
+    return (m, n, k) in _FLASHINFER_PR4266_TUNED_TACTICS
+
+
+def _log_bf16_gemm_shape(m: int, n: int, k: int) -> None:
+    key = (m, n, k)
+    if key not in _logged_bf16_gemm_shapes:
+        _logged_bf16_gemm_shapes.add(key)
+        logger.info("BF16_GEMM_SHAPE m=%d n=%d k=%d", m, n, k)
+
+
+def _ensure_bf16_splitk_gemm() -> None:
+    global _flashinfer_pr4266_run_splitk_dense, _flashinfer_pr4266_splitk_tactic
+    global _enable_bf16_splitk_gemm, _bf16_splitk_init_done
+    if _bf16_splitk_init_done:
+        return
+    _bf16_splitk_init_done = True
+    from sglang.srt.utils import is_sm100_supported
+
+    if not envs.SGLANG_ENABLE_BF16_SPLITK_GEMM.get() or not is_sm100_supported():
+        return
+    from sglang.kernels.ops.gemm.flashinfer_pr4266_dense_bf16_gemm_sm100_splitk import (
+        SplitKTactic,
+        run_splitk_dense,
+    )
+
+    _flashinfer_pr4266_splitk_tactic = SplitKTactic
+    _flashinfer_pr4266_run_splitk_dense = run_splitk_dense
+    _enable_bf16_splitk_gemm = True
+
+
+def _flashinfer_pr4266_bf16_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    x_2d = x.view(-1, x.shape[-1])
+    out = torch.empty((x_2d.shape[0], weight.shape[0]), dtype=x.dtype, device=x.device)
+    tactic = _flashinfer_pr4266_splitk_tactic(
+        *_FLASHINFER_PR4266_TUNED_TACTICS[
+            (x_2d.shape[0], weight.shape[0], weight.shape[1])
+        ]
+    )
+    _flashinfer_pr4266_run_splitk_dense(x_2d, weight.T, None, out, True, tactic)
+    return out.view(*x.shape[:-1], weight.shape[0])
+
+
 def swiglustep_and_mul(x: torch.Tensor, limit: float = 7.0) -> torch.Tensor:
     """Out-variant of swiglustep activation.
 
@@ -156,6 +250,18 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        _ensure_bf16_splitk_gemm()
+        m = x.numel() // x.shape[-1]
+        if envs.SGLANG_BF16_GEMM_LOG_SHAPES.get():
+            _log_bf16_gemm_shape(m, layer.weight.shape[0], layer.weight.shape[1])
+        if (
+            _enable_bf16_splitk_gemm
+            and bias is None
+            and use_flashinfer_pr4266_bf16_gemm(
+                m, layer.weight.shape[0], layer.weight.shape[1]
+            )
+        ):
+            return _flashinfer_pr4266_bf16_gemm(x, layer.weight)
         if use_intel_amx_backend(layer):
             x_shapes = x.shape
             if len(x_shapes) == 3:

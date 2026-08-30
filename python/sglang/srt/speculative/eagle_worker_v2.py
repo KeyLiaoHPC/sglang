@@ -96,6 +96,19 @@ _is_hip = is_hip()
 logger = logging.getLogger(__name__)
 
 
+def _qsa_index_share_requested(hf_config) -> bool:
+    """--json-model-override-args writes top-level hf_config attributes, while
+    checkpoint configs carry the flag on the nested text_config; read both."""
+    text_config = getattr(hf_config, "text_config", hf_config)
+    return bool(
+        getattr(
+            text_config,
+            "index_share_for_mtp_iteration",
+            getattr(hf_config, "index_share_for_mtp_iteration", False),
+        )
+    )
+
+
 def _get_plan_stream(
     device: str,
 ) -> Tuple[any, contextlib.AbstractContextManager]:
@@ -278,7 +291,72 @@ class EagleDraftWorker(BaseDraftWorker):
         )
 
         self.draft_runner.draft_attn_backend = self.draft_attn_backend
+        if self.draft_extend_attn_backend is not None:
+            from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+            if is_qwen_qsa(self.draft_runner.model_config.hf_config):
+                self.draft_runner.attn_backend = self.draft_extend_attn_backend
+        self._configure_qsa_mtp_index_share()
         self.tree_mask_mode = TreeMaskMode.FULL_MASK
+
+    def _configure_qsa_mtp_index_share(self) -> None:
+        """Share the draft-extend's target-aligned QSA selection across the
+        MTP decode steps (config-gated: index_share_for_mtp_iteration).
+        """
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+        from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QSAMTPSharedSparseIndices,
+        )
+
+        hf_config = self.draft_runner.model_config.hf_config
+        requested = _qsa_index_share_requested(hf_config)
+        if (
+            not requested
+            or self.topk != 1
+            or self.speculative_num_steps <= 1
+            or not is_qwen_qsa(hf_config)
+            or self.draft_attn_backend is None
+            or self.draft_extend_attn_backend is None
+        ):
+            return
+        if self.server_args.speculative_adaptive:
+            logger.warning(
+                "index_share_for_mtp_iteration is disabled under adaptive "
+                "speculative decoding"
+            )
+            return
+        layer_ids = sorted(
+            {
+                module.layer_id
+                for module in self.draft_runner.model.modules()
+                if isinstance(module, QSAIndexer)
+            }
+        )
+        if not layer_ids:
+            return
+        from sglang.srt.layers.attention.qsa.glue import resolve_qsa_sparse_backend
+
+        extend_backend = resolve_qsa_sparse_backend(self.draft_extend_attn_backend)
+        state = getattr(extend_backend, "_mtp_shared_sparse_indices", None)
+        if state is None:
+            pool = self.draft_runner.token_to_kv_pool
+            expanded_width = pool.qsa_token_topk + pool.qsa_compress_ratio - 1
+            state = QSAMTPSharedSparseIndices(
+                layer_ids=layer_ids,
+                num_requests=self.draft_runner.req_to_token_pool.req_to_token.shape[0],
+                token_topk=expanded_width,
+                tail_width=self.server_args.speculative_num_steps + 1,
+                device=self.draft_runner.device,
+            )
+        for backend in (self.draft_attn_backend, self.draft_extend_attn_backend):
+            resolved = resolve_qsa_sparse_backend(backend)
+            assert hasattr(resolved, "set_mtp_shared_sparse_indices"), type(resolved)
+            resolved.set_mtp_shared_sparse_indices(state)
+        logger.info(
+            "QSA MTP index sharing enabled: draft decode steps reuse the "
+            f"draft-extend selection for layers {layer_ids}"
+        )
 
     def init_cuda_graphs(self):
         """Capture cuda graphs."""
@@ -329,10 +407,16 @@ class EagleDraftWorker(BaseDraftWorker):
                 self.draft_attn_backend, AiterMultiStepDraftBackend
             )
 
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
         supports_cuda_draft_extend_graph = (_is_cuda or _is_musa) and (
             isinstance(self.draft_extend_attn_backend, TritonAttnBackend)
             or isinstance(self.draft_extend_attn_backend, TRTLLMMLABackend)
             or isinstance(self.draft_extend_attn_backend, TokenspeedMLABackend)
+            or (
+                self.draft_extend_attn_backend is not None
+                and is_qwen_qsa(self.draft_runner.model_config.hf_config)
+            )
         )
         # Capture extend
         # TODO: support draft extend cuda graph for more attention backends

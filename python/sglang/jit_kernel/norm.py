@@ -10,6 +10,7 @@ from sglang.jit_kernel.utils import (
     is_arch_support_pdl,
     load_jit,
     make_cpp_args,
+    tvm_ffi_jit_supported,
 )
 from sglang.kernel_api_logging import debug_kernel_api
 
@@ -67,6 +68,8 @@ def _jit_rmsnorm_module(hidden_size: int, dtype: torch.dtype) -> Module:
 
 
 def is_supported_jit_fused_add_rmsnorm_hidden_size(hidden_size: int) -> bool:
+    if not tvm_ffi_jit_supported():
+        return False
     return hidden_size > 0 and hidden_size % 16 == 0 and hidden_size <= 8192
 
 

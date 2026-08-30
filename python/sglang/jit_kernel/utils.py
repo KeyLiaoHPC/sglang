@@ -33,6 +33,16 @@ _FULL_TEST_ENV_VAR = "SGLANG_JIT_KERNEL_RUN_FULL_TESTS"
 logger = logging.getLogger(__name__)
 
 
+def tvm_ffi_jit_supported() -> bool:
+    """tvm_ffi load_jit is not usable on V100 sm70 in this fork."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return torch.cuda.get_device_capability(0) != (7, 0)
+    except Exception:
+        return False
+
+
 def should_run_full_tests() -> bool:
     return os.getenv(_FULL_TEST_ENV_VAR, "false").lower() == "true"
 

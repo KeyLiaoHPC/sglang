@@ -1570,7 +1570,7 @@ def graph_capture(stream: Optional[torch.cuda.Stream] = None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP)}
-            for group in (_MOE_EP, _MOE_TP):
+            for group in (_MOE_EP, _MOE_TP, _ATTN_TP):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -1923,13 +1923,17 @@ def initialize_model_parallel(
                 ranks = list(range(st, en))
                 group_ranks.append(ranks)
 
+        # 16-way MoE/TP AllReduce stays NCCL (kernel max world_size 8).
+        # Attn-TP is size 8; SGLANG_SM70_ATTN_TP_CUSTOM_AR opts in 1stage
+        # CustomAllreduce. graph_capture() must include _ATTN_TP or a CUDA
+        # graph records unregistered IPC and illegal-addresses.
         _ATTN_TP = init_model_parallel_group(
             group_ranks,
             get_world_group().local_rank,
             backend,
             use_pynccl=SYNC_TOKEN_IDS_ACROSS_TP or enable_symm_mem,
             use_mscclpp_allreduce=False,
-            use_custom_allreduce=False,
+            use_custom_allreduce=envs.SGLANG_SM70_ATTN_TP_CUSTOM_AR.get(),
             use_torch_symm_mem_allreduce=False,
             use_message_queue_broadcaster=envs.SGLANG_USE_MESSAGE_QUEUE_BROADCASTER.get(),
             group_name="attention_tp",

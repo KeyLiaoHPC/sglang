@@ -221,6 +221,11 @@ def can_use_custom_all_reduce_v2(
     group: ProcessGroup,
     device: torch.device,
 ) -> bool:
+    # JIT v2 kernels are Ampere/Hopper/Blackwell. On sm70 they init then
+    # cudaErrorIllegalAddress on the first attention-TP allreduce.
+    cap = torch.cuda.get_device_capability(device)
+    if cap[0] < 8:
+        return False
     # call _maybe_init_config() to ensure THRESHOLD_2_SHOT_MAP is initialized, since can_use_custom_all_reduce_v2 can be called before CustomAllReduceV2 is initialized
     _maybe_init_config()
     full_nvlink = can_use_custom_all_reduce_with_nvlink(

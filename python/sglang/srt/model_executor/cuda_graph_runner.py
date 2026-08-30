@@ -43,10 +43,18 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.unpad_graph_keys import (
+    parse_unpad_extra_graph_keys,
+    unpad_graph_key,
+    unpad_key_is_polarity,
+    unpad_key_local_bs,
+    unpad_signature_key,
+)
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     get_attention_cp_size,
+    get_attention_dp_rank,
     get_attention_tp_rank,
     get_attention_tp_size,
     set_dp_buffer_len,
@@ -128,6 +136,33 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
         foreach_copy(group_dsts, group_srcs)
 
 
+def qwen4_exp_pp_proxy_width(model_config) -> Optional[int]:
+    """HC stream width for Qwen4-Exp PP buffers, or None for other models.
+
+    Qwen4 uses ``hc_count`` (and aliases it to ``hc_mult``). The DSV4 mHC
+    path still flattens into a single residual; Qwen4 PP needs three keys
+    at ``hc_count * hidden_size`` (10240 for Flash-Next).
+    """
+    if model_config is None:
+        return None
+    text = getattr(model_config, "hf_text_config", None)
+    hf_config = getattr(model_config, "hf_config", None)
+    if text is None:
+        text = hf_config
+    model_type = getattr(text, "model_type", "") if text is not None else ""
+    arches = getattr(hf_config, "architectures", None) or []
+    is_qwen4 = model_type in ("qwen4_exp_text", "qwen4_exp") or (
+        "Qwen4ExpForConditionalGeneration" in arches
+    )
+    if not is_qwen4:
+        return None
+    hc_count = int(getattr(text, "hc_count", 0) or 0) if text is not None else 0
+    hidden = int(getattr(model_config, "hidden_size", 0) or 0)
+    if hc_count <= 1 or hidden <= 0:
+        return None
+    return hc_count * hidden
+
+
 @dataclass
 class DecodeInputBuffers(ForwardInputBuffers):
 
@@ -173,6 +208,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
         enable_mamba_track: bool,
         ne_token_table: Optional[torch.Tensor] = None,
         hc_hidden_size: Optional[int] = None,
+        qwen4_exp_pp_width: Optional[int] = None,
     ) -> "DecodeInputBuffers":
         with torch.device(device):
             input_ids = torch.zeros((max_num_token,), dtype=torch.int64)
@@ -201,16 +237,32 @@ class DecodeInputBuffers(ForwardInputBuffers):
             )
 
             if pp_size > 1:
-                # mHC (e.g. DSV4) flattens residual into hidden_states (size = hc_hidden_size).
-                is_mhc = hc_hidden_size is not None
-                hs = hc_hidden_size if is_mhc else hidden_size
-                pp_proxy_tensors = {
-                    "hidden_states": torch.zeros((max_bs, hs), dtype=dtype),
-                }
-                if not is_mhc:
-                    pp_proxy_tensors["residual"] = torch.zeros(
-                        (max_bs, hidden_size), dtype=dtype
-                    )
+                # Qwen4-Exp HC stream is hc_count * hidden (10240). Do not
+                # reuse the DSV4 is_mhc single-buffer shortcut: later ranks
+                # restore hidden plus the mix tuple.
+                if qwen4_exp_pp_width is not None:
+                    pp_proxy_tensors = {
+                        "hidden_states": torch.zeros(
+                            (max_bs, qwen4_exp_pp_width), dtype=dtype
+                        ),
+                        "residual_hc": torch.zeros(
+                            (max_bs, qwen4_exp_pp_width), dtype=dtype
+                        ),
+                        "residual_hc_normed": torch.zeros(
+                            (max_bs, qwen4_exp_pp_width), dtype=dtype
+                        ),
+                    }
+                else:
+                    # mHC (e.g. DSV4) flattens residual into hidden_states.
+                    is_mhc = hc_hidden_size is not None
+                    hs = hc_hidden_size if is_mhc else hidden_size
+                    pp_proxy_tensors = {
+                        "hidden_states": torch.zeros((max_bs, hs), dtype=dtype),
+                    }
+                    if not is_mhc:
+                        pp_proxy_tensors["residual"] = torch.zeros(
+                            (max_bs, hidden_size), dtype=dtype
+                        )
             else:
                 pp_proxy_tensors = None
 
@@ -293,10 +345,13 @@ class DecodeInputBuffers(ForwardInputBuffers):
         dsa_enable_prefill_cp: bool,
         enable_num_token_non_padded_flag: bool,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
+        use_sum_len_token_copy: bool = False,
     ):
         if bs != raw_bs:
             self.seq_lens.fill_(seq_len_fill_value)
             self.out_cache_loc.zero_()
+            self.positions.zero_()
+            self.input_ids.zero_()
             # Pair with seq_lens fill: padded rows must point at reserved
             # req_pool slot 0 (req_to_token[0, :] is all zeros from init),
             # so dummy attention reads land on slot 0 instead of a stale
@@ -364,8 +419,19 @@ class DecodeInputBuffers(ForwardInputBuffers):
             srcs.append(forward_batch.bootstrap_room_ids_int)
 
         if require_gathered_buffer:
-            self.global_num_tokens_gpu.fill_(bs * num_tokens_per_bs)
-            self.global_num_tokens_for_logprob_gpu.fill_(bs * num_tokens_per_bs)
+            # Exact-signature graphs: copy the live vector when this key is
+            # a SUM_LEN polarity. Never fill_ [bs, bs] into a SUM_LEN graph.
+            if use_sum_len_token_copy and forward_batch.global_num_tokens_gpu is not None:
+                self.global_num_tokens_gpu.copy_(forward_batch.global_num_tokens_gpu)
+                if forward_batch.global_num_tokens_for_logprob_gpu is not None:
+                    self.global_num_tokens_for_logprob_gpu.copy_(
+                        forward_batch.global_num_tokens_for_logprob_gpu
+                    )
+            else:
+                self.global_num_tokens_gpu.fill_(bs * num_tokens_per_bs)
+                self.global_num_tokens_for_logprob_gpu.fill_(
+                    bs * num_tokens_per_bs
+                )
 
         if enable_num_token_non_padded_flag:
             if require_gathered_buffer and not dsa_enable_prefill_cp:
@@ -525,7 +591,27 @@ def get_batch_sizes_to_capture(model_runner: ModelRunner, num_tokens_per_bs=1):
         capture_bs += [num_max_requests]
 
     # Model input token count = bs * num_tokens_per_bs; must be a multiple of attn_tp_size.
-    capture_bs = [bs for bs in capture_bs if bs * num_tokens_per_bs % mul_base == 0]
+    # Unpad polarity sizes (bs=1 plus SGLANG_SM70_UNPAD_GRAPH_KEYS) skip the
+    # attn_tp multiple. No exact captured key means eager, not pad-to-8.
+    extra_unpad_sizes = {
+        bs
+        for bs, _ in parse_unpad_extra_graph_keys(
+            envs.SGLANG_SM70_UNPAD_GRAPH_KEYS.get()
+        )
+    }
+    capture_bs = [
+        bs
+        for bs in capture_bs
+        if bs * num_tokens_per_bs % mul_base == 0
+        or (
+            envs.SGLANG_SM70_UNPAD_DECODE.get()
+            and (bs == 1 or bs in extra_unpad_sizes)
+        )
+    ]
+    if envs.SGLANG_SM70_UNPAD_DECODE.get():
+        for bs in extra_unpad_sizes:
+            if bs not in capture_bs:
+                capture_bs.append(bs)
     capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
     capture_bs = list(sorted(set(capture_bs)))
 
@@ -747,6 +833,9 @@ class CudaGraphRunner:
             hc_hidden_size=getattr(
                 self.model_runner.model_config, "hc_hidden_size", None
             ),
+            qwen4_exp_pp_width=qwen4_exp_pp_proxy_width(
+                self.model_runner.model_config
+            ),
         )
         self.buffers.share_buffers()
 
@@ -770,6 +859,59 @@ class CudaGraphRunner:
     def _cache_loc_dtype(self):
         return torch.int64
 
+    def _unpad_graph_key_from_busy_dp(self, bs: int, busy_dp: Optional[int]):
+        return unpad_graph_key(bs, busy_dp)
+
+    def _unpad_graph_key_from_batch(self, forward_batch: ForwardBatch, bs: int):
+        if (
+            not envs.SGLANG_SM70_UNPAD_DECODE.get()
+            or self.dp_size <= 1
+            or not self.require_mlp_tp_gather
+        ):
+            return bs
+        key = unpad_signature_key(getattr(forward_batch, "global_num_tokens_cpu", None))
+        return bs if key is None else key
+
+    def _replay_uses_sum_len_graph(self, graph_key) -> bool:
+        return (
+            bool(envs.SGLANG_SM70_UNPAD_DECODE.get())
+            and self.require_mlp_tp_gather
+            and self.dp_size > 1
+            and unpad_key_is_polarity(graph_key)
+        )
+
+    def _align_dp_buffer_to_graph(
+        self, forward_batch: ForwardBatch, bs: int, use_sum_len: bool
+    ) -> None:
+        """Match set_dp_buffer_len / dp_padding_mode to the captured graph.
+
+        Live unpad prepare forces SUM_LEN on one-DP-idle decode. Balanced
+        graphs 8/16 stay MAX_LEN [bs, bs]. Polarity keys stay SUM_LEN.
+        """
+        n = bs * self.num_tokens_per_bs
+        if use_sum_len:
+            counts = [int(c) for c in (forward_batch.global_num_tokens_cpu or [n])]
+            if not counts:
+                counts = [n]
+            local = (
+                counts[get_attention_dp_rank()] if len(counts) > 1 else counts[0]
+            )
+            if local <= 0:
+                local = 1
+            set_dp_buffer_len(max(sum(counts), 1), local, False, counts)
+            forward_batch.dp_padding_mode = DpPaddingMode.SUM_LEN
+            return
+        if self.require_mlp_tp_gather:
+            counts = [n] * self.dp_size
+            set_dp_buffer_len(n * self.dp_size, n, True, counts)
+        else:
+            counts = [n]
+            set_dp_buffer_len(n, n, True, counts)
+        forward_batch.dp_padding_mode = DpPaddingMode.MAX_LEN
+        forward_batch.global_num_tokens_cpu = list(counts)
+        if forward_batch.global_num_tokens_for_logprob_cpu is not None:
+            forward_batch.global_num_tokens_for_logprob_cpu = list(counts)
+
     def can_run(self, forward_batch: ForwardBatch):
         # Disable for token embedding overrides (dynamic per-request)
         if forward_batch.replace_embeds is not None:
@@ -785,13 +927,29 @@ class CudaGraphRunner:
         else:
             cuda_graph_bs = forward_batch.batch_size
 
-        graph_key = cuda_graph_bs
+        if (
+            envs.SGLANG_SM70_UNPAD_DECODE.get()
+            and self.require_mlp_tp_gather
+            and self.dp_size > 1
+        ):
+            graph_key = unpad_signature_key(forward_batch.global_num_tokens_cpu)
+            if graph_key is None:
+                return False
+        else:
+            graph_key = self._unpad_graph_key_from_batch(forward_batch, cuda_graph_bs)
         if self.enable_pdmux:
-            graph_key = f"{get_current_stream_idx()}_{cuda_graph_bs}"
+            graph_key = f"{get_current_stream_idx()}_{graph_key}"
 
         is_bs_supported = (
             graph_key in self.graphs
-            if self.disable_padding
+            if (
+                self.disable_padding
+                or (
+                    envs.SGLANG_SM70_UNPAD_DECODE.get()
+                    and self.require_mlp_tp_gather
+                    and self.dp_size > 1
+                )
+            )
             else cuda_graph_bs <= self.max_bs
         )
 
@@ -899,14 +1057,42 @@ class CudaGraphRunner:
                     num_tokens=bs * self.num_tokens_per_bs,
                     tp_group=self.model_runner.tp_group,
                 ) as forward:
-                    (
-                        graph,
-                        output_buffers,
-                    ) = self.capture_one_batch_size(bs, forward, stream_idx)
-                    # For pd_multiplexing, we need to save the graph and output buffers
-                    key = bs if stream_idx is None else f"{stream_idx}_{bs}"
-                    self.graphs[key] = graph
-                    self.output_buffers[key] = output_buffers
+                    polarities = [None]
+                    if (
+                        envs.SGLANG_SM70_UNPAD_DECODE.get()
+                        and self.require_mlp_tp_gather
+                        and self.dp_size > 1
+                    ):
+                        extra_busy = [
+                            busy
+                            for ebs, busy in parse_unpad_extra_graph_keys(
+                                envs.SGLANG_SM70_UNPAD_GRAPH_KEYS.get()
+                            )
+                            if ebs == bs
+                        ]
+                        if extra_busy:
+                            polarities = list(extra_busy)
+                            if (
+                                bs != 1
+                                and (bs * self.num_tokens_per_bs)
+                                % max(get_attention_tp_size(), 1)
+                                == 0
+                            ):
+                                polarities = [None] + polarities
+                        elif bs == 1:
+                            polarities = list(range(self.dp_size))
+                    for busy_dp in polarities:
+                        (
+                            graph,
+                            output_buffers,
+                        ) = self.capture_one_batch_size(
+                            bs, forward, stream_idx, unpad_busy_dp=busy_dp
+                        )
+                        key = self._unpad_graph_key_from_busy_dp(bs, busy_dp)
+                        if stream_idx is not None:
+                            key = f"{stream_idx}_{key}"
+                        self.graphs[key] = graph
+                        self.output_buffers[key] = output_buffers
 
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes
@@ -928,6 +1114,12 @@ class CudaGraphRunner:
 
         if self.enable_profile_cuda_graph:
             self._post_process_after_profile(prof)
+
+        if envs.SGLANG_SM70_UNPAD_DECODE.get():
+            log_info_on_rank0(
+                logger,
+                f"Unpad CUDA graph keys: {sorted(self.graphs.keys(), key=str)}",
+            )
 
     def _capture_graph(self, graph, pool, stream, run_once_fn):
         if self.model_runner.server_args.debug_cuda_graph:
@@ -970,7 +1162,11 @@ class CudaGraphRunner:
         return torch.cuda.CUDAGraph()
 
     def capture_one_batch_size(
-        self, bs: int, forward: Callable, stream_idx: Optional[int] = None
+        self,
+        bs: int,
+        forward: Callable,
+        stream_idx: Optional[int] = None,
+        unpad_busy_dp: Optional[int] = None,
     ):
         buffers: DecodeInputBuffers = self.buffers
         graph = self._create_device_graph()
@@ -1017,7 +1213,23 @@ class CudaGraphRunner:
                 {k: v[:num_tokens] for k, v in buffers.pp_proxy_tensors.items()}
             )
 
-        if self.require_mlp_tp_gather:
+        unpad_polarity = (
+            envs.SGLANG_SM70_UNPAD_DECODE.get()
+            and unpad_busy_dp is not None
+            and self.require_mlp_tp_gather
+            and self.dp_size > 1
+        )
+        if unpad_polarity:
+            token_vec = [0] * self.dp_size
+            token_vec[unpad_busy_dp] = num_tokens
+            token_t = torch.tensor(
+                token_vec, dtype=torch.int32, device=input_ids.device
+            )
+            buffers.global_num_tokens_gpu.copy_(token_t)
+            buffers.global_num_tokens_for_logprob_gpu.copy_(token_t)
+            global_dp_buffer_len = num_tokens
+            capture_dp_padding_mode = DpPaddingMode.SUM_LEN
+        elif self.require_mlp_tp_gather:
             buffers.global_num_tokens_gpu.copy_(
                 torch.tensor(
                     [num_tokens] * self.dp_size,
@@ -1033,6 +1245,7 @@ class CudaGraphRunner:
                 )
             )
             global_dp_buffer_len = num_tokens * self.dp_size
+            capture_dp_padding_mode = DpPaddingMode.get_default_mode_in_cuda_graph()
         elif self.require_attn_tp_gather:
             buffers.global_num_tokens_gpu.copy_(
                 torch.tensor(
@@ -1049,8 +1262,10 @@ class CudaGraphRunner:
                 )
             )
             global_dp_buffer_len = num_tokens
+            capture_dp_padding_mode = DpPaddingMode.get_default_mode_in_cuda_graph()
         else:
             global_dp_buffer_len = None
+            capture_dp_padding_mode = DpPaddingMode.get_default_mode_in_cuda_graph()
 
         spec_info = self.get_spec_info(num_tokens)
         if self.capture_hidden_mode != CaptureHiddenMode.FULL:
@@ -1102,7 +1317,7 @@ class CudaGraphRunner:
             positions=positions,
             global_num_tokens_gpu=buffers.global_num_tokens_gpu,
             global_num_tokens_for_logprob_gpu=buffers.global_num_tokens_for_logprob_gpu,
-            dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(),
+            dp_padding_mode=capture_dp_padding_mode,
             global_dp_buffer_len=global_dp_buffer_len,
             mrope_positions=mrope_positions,
             spec_algorithm=self.model_runner.spec_algorithm,
@@ -1258,8 +1473,19 @@ class CudaGraphRunner:
         raw_bs = forward_batch.batch_size
         raw_num_token = raw_bs * self.num_tokens_per_bs
 
-        # Pad
-        if self.require_mlp_tp_gather:
+        # Pad. Unpad replay uses the exact captured signature, never
+        # bisect-pad a polarity vector into a larger MAX_LEN graph.
+        graph_key = None
+        if (
+            envs.SGLANG_SM70_UNPAD_DECODE.get()
+            and self.require_mlp_tp_gather
+            and self.dp_size > 1
+        ):
+            graph_key = unpad_signature_key(forward_batch.global_num_tokens_cpu)
+        if graph_key is not None:
+            bs = unpad_key_local_bs(graph_key)
+            use_sum_len = self._replay_uses_sum_len_graph(graph_key)
+        elif self.require_mlp_tp_gather:
             max_num_tokens = max(forward_batch.global_num_tokens_cpu)
             max_batch_size = (
                 max_num_tokens / self.num_tokens_per_bs
@@ -1269,9 +1495,12 @@ class CudaGraphRunner:
                 else max_num_tokens
             )
             index = bisect.bisect_left(self.capture_bs, max_batch_size)
+            bs = self.capture_bs[index]
+            use_sum_len = self._replay_uses_sum_len_graph(bs)
         else:
             index = bisect.bisect_left(self.capture_bs, raw_bs)
-        bs = self.capture_bs[index]
+            bs = self.capture_bs[index]
+            use_sum_len = self._replay_uses_sum_len_graph(bs)
 
         buffers.populate_from_forward_batch(
             forward_batch=forward_batch,
@@ -1286,7 +1515,9 @@ class CudaGraphRunner:
             dsa_enable_prefill_cp=self.enable_prefill_cp,
             enable_num_token_non_padded_flag=enable_num_token_non_padded(),
             pp_proxy_tensors=pp_proxy_tensors,
+            use_sum_len_token_copy=use_sum_len,
         )
+        self._align_dp_buffer_to_graph(forward_batch, bs, use_sum_len)
 
         if (
             self.model_runner.spec_algorithm.is_dflash_family()
@@ -1312,6 +1543,9 @@ class CudaGraphRunner:
             attn_backend = self.attn_backend
         # FIXME: implicit channel for backends (dsv4) that need forward_batch
         # in replay metadata prep. Should become a real param on the interface.
+        # Graph pad tail: seq_len fill_value=1, req_pool/mamba index=0.
+        # Tell QSA so layout aliases those rows instead of leftover capture ids.
+        forward_batch.num_padding = max(bs - raw_bs, 0)
         attn_backend._replay_forward_batch = forward_batch
         seq_lens_sum_arg = (
             None
@@ -1334,6 +1568,7 @@ class CudaGraphRunner:
         self.raw_bs = raw_bs
         self.raw_num_token = raw_num_token
         self.bs = bs
+        self.graph_key = self._unpad_graph_key_from_batch(forward_batch, bs)
 
         if self.model_runner.hisparse_coordinator is not None:
             self.model_runner.hisparse_coordinator.num_real_reqs.fill_(raw_bs)
@@ -1362,10 +1597,9 @@ class CudaGraphRunner:
                 )
 
         # Replay
+        graph_key = getattr(self, "graph_key", self.bs)
         if self.enable_pdmux:
-            graph_key = f"{get_current_stream_idx()}_{self.bs}"
-        else:
-            graph_key = self.bs
+            graph_key = f"{get_current_stream_idx()}_{graph_key}"
         ctx = (
             self.model_runner.device_timer.wrap(
                 metadata={

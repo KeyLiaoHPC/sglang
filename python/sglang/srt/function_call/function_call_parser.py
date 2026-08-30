@@ -73,6 +73,8 @@ class FunctionCallParser:
         "pythonic": PythonicDetector,
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,
+        # froggeric / vLLM name for Qwen 3.5–3.8 native XML (`<function=...>`).
+        "qwen3_xml": Qwen3CoderDetector,
         "qwen3_coder": Qwen3CoderDetector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,

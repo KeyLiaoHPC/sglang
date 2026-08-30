@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import array
 import copy
 import json
 import logging
+import re
 import time
 import uuid
+import zlib
 from enum import Enum
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Dict, List, Optional, Union
@@ -547,7 +550,8 @@ class OpenAIServingChat(OpenAIServingBase):
             return_routed_experts=request.return_routed_experts,
             routed_experts_start_len=request.routed_experts_start_len,
             rid=request.rid,
-            extra_key=self._compute_extra_key(request),
+            extra_key=self._compute_extra_key(request)
+            or self._prefix_sticky_extra_key(processed_messages),
             require_reasoning=require_reasoning,
             priority=request.priority,
             routing_key=self.extract_routing_key(raw_request),
@@ -560,6 +564,27 @@ class OpenAIServingChat(OpenAIServingBase):
         )
 
         return adapted_request, request
+
+    def _prefix_sticky_extra_key(
+        self, processed_messages: MessageProcessingResult
+    ) -> Optional[str]:
+        """Stable DP-routing salt from the first page of the rendered prompt.
+
+        Clients that resend full chat history share this prefix, so turn 2
+        stays on the same DP rank as turn 1 and can hit the radix tree.
+        """
+        prompt_ids = getattr(processed_messages, "prompt_ids", None)
+        if not isinstance(prompt_ids, list) or not prompt_ids:
+            return None
+        if prompt_ids and isinstance(prompt_ids[0], list):
+            prompt_ids = prompt_ids[0]
+        page = int(
+            getattr(self.tokenizer_manager.server_args, "page_size", None) or 64
+        )
+        prefix = prompt_ids[:page]
+        if not prefix or not isinstance(prefix[0], int):
+            return None
+        return f"qwen_prefix:{zlib.crc32(array.array('I', prefix).tobytes()) & 0xFFFFFFFF:08x}"
 
     def _process_messages(
         self, request: ChatCompletionRequest, is_multimodal: bool
@@ -1374,6 +1399,23 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             return tool_call_id
 
+    def _qwen_tool_call_parser_fallback(self, text: str) -> Optional[str]:
+        """If the configured Qwen parser sees a tag but the wire format is the other dialect, retry.
+
+        Official Qwen 3.5–3.8 templates + ``--tool-call-parser auto`` resolve to
+        ``qwen`` (JSON). The models are trained on XML ``<function=...>``. A JSON
+        parser then returns zero calls and the serving layer used to rewrite
+        ``finish_reason`` to ``tool_calls``, which looks like a silent stop.
+        """
+        current = self.tool_call_parser
+        if current in ("qwen", "qwen25") and "<function=" in text:
+            return "qwen3_coder"
+        if current in ("qwen3_coder", "qwen3_xml", "step3p5") and re.search(
+            r"<tool_call>\s*\{", text
+        ):
+            return "qwen"
+        return None
+
     def _process_tool_calls(
         self,
         text: str,
@@ -1390,17 +1432,28 @@ class OpenAIServingChat(OpenAIServingBase):
         # For required/named: only use parser when structural_tag was used
         # as constraint (mirrors the streaming path). For auto: always try.
         if self.tool_call_parser:
-            parser = FunctionCallParser(tools, self.tool_call_parser)
-            should_try_parser = (
-                not is_required or parser.detector.supports_structural_tag()
-            )
-            if should_try_parser and parser.has_tool_call(text):
+            parser_names = [self.tool_call_parser]
+            fallback = self._qwen_tool_call_parser_fallback(text)
+            if fallback and fallback not in parser_names:
+                parser_names.append(fallback)
+
+            for parser_name in parser_names:
+                parser = FunctionCallParser(tools, parser_name)
+                should_try_parser = (
+                    not is_required or parser.detector.supports_structural_tag()
+                )
+                if not (should_try_parser and parser.has_tool_call(text)):
+                    continue
                 original_finish_type = finish_reason["type"]
-                if finish_reason["type"] == "stop":
-                    finish_reason["type"] = "tool_calls"
-                    finish_reason["matched"] = None
                 try:
-                    text, call_info_list = parser.parse_non_stream(text)
+                    parsed_text, call_info_list = parser.parse_non_stream(text)
+                    if not call_info_list:
+                        # Tag present but this dialect produced no calls. Do not
+                        # claim finish_reason=tool_calls; try the next parser.
+                        continue
+                    if finish_reason["type"] == "stop":
+                        finish_reason["type"] = "tool_calls"
+                        finish_reason["matched"] = None
                     tool_calls = []
                     for call_info in call_info_list:
                         tool_id = self._process_tool_call_id(
@@ -1416,11 +1469,12 @@ class OpenAIServingChat(OpenAIServingBase):
                                 ),
                             )
                         )
-                    return ToolCallProcessingResult(tool_calls, text, finish_reason)
+                    return ToolCallProcessingResult(
+                        tool_calls, parsed_text, finish_reason
+                    )
                 except Exception as e:
                     logger.error(f"Tool call parsing error: {e}")
                     finish_reason["type"] = original_finish_type
-                    return ToolCallProcessingResult(None, text, finish_reason)
 
         # json_schema constraint → JSON array output for required/named
         if is_required:

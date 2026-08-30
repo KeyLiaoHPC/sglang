@@ -1916,6 +1916,17 @@ def _execute_server_warmup(server_args: ServerArgs):
     # capture the spec decode CUDA graphs, so the first user /generate still pays ~4 s.
     force_text_warmup = spec_algo in ("DFLASH", "DSPARK")
     is_vlm = bool(model_info.get("has_image_understanding", False)) and not is_mps()
+    try:
+        import torch
+
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(0) == (7, 0):
+            # 32 GB leftover after DP2×EP16 KV is ~0.4 GB; image warmup
+            # compiles vision Triton and OOMs. Text warmup is enough for P0.
+            if is_vlm:
+                force_text_warmup = True
+                logger.info("sm70: using text warmup instead of VLM image warmup")
+    except Exception:
+        pass
     if model_info["is_generation"]:
         if (
             is_vlm

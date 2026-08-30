@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+import torch.nn.functional as F
+
 from sglang.jit_kernel.utils import (
     cache_once,
     get_jit_cuda_arch,
@@ -11,6 +13,7 @@ from sglang.jit_kernel.utils import (
     is_hip_runtime,
     load_jit,
     make_cpp_args,
+    tvm_ffi_jit_supported,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -93,6 +96,25 @@ def run_activation(
     hidden_size = input.shape[-1] // 2
     if out is None:
         out = input.new_empty(*input.shape[:-1], hidden_size)
+    if not tvm_ffi_jit_supported():
+        x = input[..., :hidden_size]
+        y = input[..., hidden_size:]
+        if op_name == "silu":
+            act = F.silu(x)
+        elif op_name == "gelu_tanh":
+            act = F.gelu(x, approximate="tanh")
+        else:
+            act = F.gelu(x)
+        result = act * y
+        if expert_ids is not None:
+            flat = result.reshape(-1, hidden_size)
+            out_flat = out.reshape(-1, hidden_size)
+            token_ids = torch.arange(flat.shape[0], device=flat.device) // expert_step
+            keep = (expert_ids[token_ids] != -1).unsqueeze(-1)
+            out_flat.copy_(torch.where(keep, flat, out_flat))
+        else:
+            out.copy_(result)
+        return out
     if expert_ids is None:
         _run_activation_inplace(op_name, input, out)
     else:

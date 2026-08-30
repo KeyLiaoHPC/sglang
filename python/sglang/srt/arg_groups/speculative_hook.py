@@ -23,6 +23,7 @@ _BUILTIN_MTP_MODEL_ARCHS = {
     "Qwen3MoeForCausalLM",
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
     "HYV3ForCausalLM",
 }
 

@@ -374,6 +374,20 @@ class ModelRunnerKVCacheMixin:
                         pre_alloc_size=pre_alloc_size,
                     )
             elif config := self.mambaish_config:
+                from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+
+                ple_kwargs = {}
+                if isinstance(config, Qwen4ExpTextConfig):
+                    ple_kwargs = dict(
+                        short_conv_layer_ids=[
+                            i
+                            for i in config.short_conv_layer_ids
+                            if self.start_layer <= i < self.end_layer
+                        ],
+                        short_conv_state_shape=config.short_conv_state_shape,
+                        ngram_context_len=config.ngram_context_len,
+                        ngram_eos_token_id=int(config.eos_token_id),
+                    )
                 self.req_to_token_pool = HybridReqToTokenPool(
                     size=max_num_reqs,
                     mamba_size=self.server_args.max_mamba_cache_size,
@@ -394,6 +408,7 @@ class ModelRunnerKVCacheMixin:
                     speculative_num_draft_tokens=max_spec_draft_tokens,
                     enable_overlap_schedule=not self.server_args.disable_overlap_schedule,
                     start_layer=self.start_layer,
+                    **ple_kwargs,
                 )
             else:
                 self.req_to_token_pool = ReqToTokenPool(
@@ -669,7 +684,36 @@ class ModelRunnerKVCacheMixin:
                         "kv_lora_rank": self.model_config.kv_lora_rank,
                         "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
                     }
-                self.token_to_kv_pool = HybridLinearKVPool(
+                from sglang.srt.layers.attention.qsa.config import (
+                    QSA_VARIANT_TOKENWISE,
+                    parse_qsa_profile,
+                )
+                from sglang.srt.mem_cache.qsa_kv_pool import (
+                    QSATokenToKVPool,
+                    QwenDSATokenToKVPool,
+                )
+
+                qsa_profile = parse_qsa_profile(self.model_config.hf_text_config)
+                if qsa_profile is None:
+                    pool_class = HybridLinearKVPool
+                    extra_args["use_mla"] = self.use_mla_backend
+                elif qsa_profile.variant == QSA_VARIANT_TOKENWISE:
+                    pool_class = QwenDSATokenToKVPool
+                    extra_args.update(
+                        qsa_index_kv_heads=qsa_profile.kv_heads,
+                        qsa_index_head_dim=qsa_profile.head_dim,
+                        qsa_token_budget=qsa_profile.budget,
+                    )
+                else:
+                    pool_class = QSATokenToKVPool
+                    extra_args.update(
+                        qsa_index_kv_heads=qsa_profile.kv_heads,
+                        qsa_index_head_dim=qsa_profile.head_dim,
+                        qsa_compress_ratio=qsa_profile.compress_ratio,
+                        qsa_token_topk=qsa_profile.budget,
+                        num_request_slots=self.req_to_token_pool.req_to_token.shape[0],
+                    )
+                self.token_to_kv_pool = pool_class(
                     page_size=self.page_size,
                     size=self.max_total_num_tokens,
                     dtype=self.kv_cache_dtype,
@@ -691,7 +735,6 @@ class ModelRunnerKVCacheMixin:
                     device=self.device,
                     mamba_pool=self.req_to_token_pool.mamba_pool,
                     enable_memory_saver=self.server_args.enable_memory_saver,
-                    use_mla=self.use_mla_backend,
                     start_layer=self.start_layer,
                     **extra_args,
                 )

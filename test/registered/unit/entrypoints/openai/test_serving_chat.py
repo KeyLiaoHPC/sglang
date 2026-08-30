@@ -21,7 +21,9 @@ from fastapi import Request
 
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
+    Function,
     MessageProcessingResult,
+    Tool,
 )
 from sglang.srt.entrypoints.openai.serving_chat import (
     OpenAIServingChat,
@@ -1947,6 +1949,62 @@ class TestNormalizeToolContent(unittest.TestCase):
             "tool", ["plain", {"type": "text", "text": "rich"}]
         )
         self.assertEqual(result, "plain rich")
+
+
+class TestQwenToolCallParserFalseEnd(unittest.TestCase):
+    """XML Qwen tool calls must not be finished as empty tool_calls under the JSON parser."""
+
+    def setUp(self):
+        tm = _MockTokenizerManager()
+        tm.server_args.tool_call_parser = "qwen"
+        self.chat = OpenAIServingChat(tm, _MockTemplateManager())
+        self.tools = [
+            Tool(
+                type="function",
+                function=Function(
+                    name="get_weather",
+                    description="Get weather",
+                    parameters={
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                ),
+            )
+        ]
+
+    def test_xml_function_tag_falls_back_to_qwen3_coder(self):
+        text = (
+            "<tool_call>\n"
+            "<function=get_weather>\n"
+            "<parameter=city>\n"
+            "Paris\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>"
+        )
+        finish_reason = {"type": "stop", "matched": 248046}
+        tool_calls, _remaining, fr = self.chat._process_tool_calls(
+            text=text,
+            tools=self.tools,
+            finish_reason=finish_reason,
+        )
+        self.assertIsNotNone(tool_calls)
+        self.assertEqual(len(tool_calls), 1)
+        self.assertEqual(tool_calls[0].function.name, "get_weather")
+        self.assertEqual(fr["type"], "tool_calls")
+
+    def test_unparseable_tool_tag_keeps_stop_finish(self):
+        text = "<tool_call>\nnot-json-and-not-xml\n</tool_call>"
+        finish_reason = {"type": "stop", "matched": 248046}
+        tool_calls, remaining, fr = self.chat._process_tool_calls(
+            text=text,
+            tools=self.tools,
+            finish_reason=finish_reason,
+        )
+        self.assertIsNone(tool_calls)
+        self.assertEqual(remaining, text)
+        self.assertEqual(fr["type"], "stop")
 
 
 if __name__ == "__main__":

@@ -313,6 +313,17 @@ class TestToolCallParserDetection(unittest.TestCase):
                 ["<tool_call>", "<arg_key>", "<arg_value>", "<|endoftext|>"],
                 "glm45",
             ),
+            (
+                "qwen_xml_froggeric_beats_json_qwen",
+                (
+                    "{% set enable_thinking = enable_thinking if enable_thinking is defined else true %}\n"
+                    "<tool_call>\n<function=example_function_name>\n"
+                    "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                    "</function>\n</tool_call>"
+                ),
+                [],
+                "qwen3_coder",
+            ),
         ]
         for name, template, vocab, expected in cases:
             with self.subTest(name=name):
@@ -352,6 +363,10 @@ class TestToolCallParserDetection(unittest.TestCase):
         minicpm5_idx = rule_names.index("minicpm5")
         self.assertLess(minicpm5_idx, rule_names.index("mimo"))
         self.assertLess(minicpm5_idx, rule_names.index("qwen"))
+
+    def test_qwen3_xml_rule_precedes_qwen(self):
+        rule_index = {rule.name: i for i, rule in enumerate(TOOL_CALL_PARSER_RULES)}
+        self.assertLess(rule_index["qwen3_xml"], rule_index["qwen"])
 
     def test_minicpm5_not_misclassified_as_qwen(self):
         template = (

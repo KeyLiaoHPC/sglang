@@ -75,39 +75,21 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         num_experts, w13_n, hidden_size = layer.w13_weight.shape
         intermediate_size = w13_n // 2
-        # TurboMind's gated epilogue expects gate/up rows interleaved.
-        gate, up = (
-            layer.w13_weight[:, :intermediate_size],
-            layer.w13_weight[:, intermediate_size:],
-        )
-        w13 = torch.stack((gate, up), dim=2).reshape(-1, hidden_size)
         ops = torch.ops.sglang_sm70_turbomind
-        r13 = ops.f16_prepare(w13)
-        w13_k_ld = int(r13[1][0].item())
-        w13_tm = r13[0].reshape(num_experts, 2 * intermediate_size, hidden_size)
-
-        w2 = layer.w2_weight.reshape(-1, intermediate_size)
-        r2 = ops.f16_prepare(w2)
-        w2_k_ld = int(r2[1][0].item())
-        w2_tm = r2[0].reshape(num_experts, hidden_size, intermediate_size)
-
-        layer.w13_tm_weight = Parameter(w13_tm, requires_grad=False)
-        layer.w2_tm_weight = Parameter(w2_tm, requires_grad=False)
-        layer.w13_weight = None
-        layer.w2_weight = None
-
-        layer.w13_weight_ptrs = Parameter(
-            ops.f16_moe_build_ptrs(
-                layer.w13_tm_weight, w13_k_ld, num_experts
-            )[0],
-            requires_grad=False,
-        )
-        layer.w2_weight_ptrs = Parameter(
-            ops.f16_moe_build_ptrs(
-                layer.w2_tm_weight, w2_k_ld, num_experts
-            )[0],
-            requires_grad=False,
-        )
+        # Full concatenated convert matches the s884 layout the GEMM expects.
+        # A second full copy can OOM on 32 GB; fall back to per-expert in-place.
+        try:
+            self._process_full_matrix(
+                layer, ops, num_experts, hidden_size, intermediate_size
+            )
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            logger.warning(
+                "SM70 FP16 MoE full-matrix convert OOM; trying per-expert in-place"
+            )
+            self._process_per_expert(
+                layer, ops, num_experts, hidden_size, intermediate_size
+            )
 
         layer.sm70_num_experts = num_experts
         layer.sm70_hidden_size = hidden_size
@@ -122,6 +104,84 @@ class SM70FP16MoEMethod(UnquantizedFusedMoEMethod):
                 "(experts=%d hidden=%d intermediate=%d topk=%d)",
                 *config,
             )
+
+    def _process_full_matrix(
+        self, layer, ops, num_experts, hidden_size, intermediate_size
+    ) -> None:
+        gate, up = (
+            layer.w13_weight[:, :intermediate_size],
+            layer.w13_weight[:, intermediate_size:],
+        )
+        w13 = torch.stack((gate, up), dim=2).reshape(-1, hidden_size).contiguous()
+        layer.w13_weight = None
+        del gate, up
+        torch.cuda.empty_cache()
+        r13 = ops.f16_prepare(w13)
+        del w13
+        w13_k_ld = int(r13[1][0].item())
+        w13_tm = r13[0].reshape(num_experts, 2 * intermediate_size, hidden_size)
+        del r13
+
+        w2 = layer.w2_weight.reshape(-1, intermediate_size).contiguous()
+        layer.w2_weight = None
+        torch.cuda.empty_cache()
+        r2 = ops.f16_prepare(w2)
+        del w2
+        w2_k_ld = int(r2[1][0].item())
+        w2_tm = r2[0].reshape(num_experts, hidden_size, intermediate_size)
+        del r2
+
+        layer.w13_tm_weight = Parameter(w13_tm, requires_grad=False)
+        layer.w2_tm_weight = Parameter(w2_tm, requires_grad=False)
+        layer.w13_weight_ptrs = Parameter(
+            ops.f16_moe_build_ptrs(layer.w13_tm_weight, w13_k_ld, num_experts)[0],
+            requires_grad=False,
+        )
+        layer.w2_weight_ptrs = Parameter(
+            ops.f16_moe_build_ptrs(layer.w2_tm_weight, w2_k_ld, num_experts)[0],
+            requires_grad=False,
+        )
+
+    def _process_per_expert(
+        self, layer, ops, num_experts, hidden_size, intermediate_size
+    ) -> None:
+        w13 = layer.w13_weight.data
+        w13_k_ld = None
+        for expert_id in range(num_experts):
+            gate = w13[expert_id, :intermediate_size]
+            up = w13[expert_id, intermediate_size:]
+            interleaved = (
+                torch.stack((gate, up), dim=1).reshape(-1, hidden_size).contiguous()
+            )
+            packed, meta = ops.f16_prepare(interleaved)
+            if w13_k_ld is None:
+                w13_k_ld = int(meta[0].item())
+            w13[expert_id].copy_(packed.view_as(w13[expert_id]))
+            del interleaved, packed
+        layer.w13_tm_weight = layer.w13_weight
+        layer.w13_weight = None
+
+        w2 = layer.w2_weight.data
+        w2_k_ld = None
+        for expert_id in range(num_experts):
+            packed, meta = ops.f16_prepare(
+                w2[expert_id].reshape(-1, intermediate_size)
+            )
+            if w2_k_ld is None:
+                w2_k_ld = int(meta[0].item())
+            w2[expert_id].copy_(packed.view_as(w2[expert_id]))
+            del packed
+        layer.w2_tm_weight = layer.w2_weight
+        layer.w2_weight = None
+
+        layer.w13_weight_ptrs = Parameter(
+            ops.f16_moe_build_ptrs(layer.w13_tm_weight, w13_k_ld, num_experts)[0],
+            requires_grad=False,
+        )
+        layer.w2_weight_ptrs = Parameter(
+            ops.f16_moe_build_ptrs(layer.w2_tm_weight, w2_k_ld, num_experts)[0],
+            requires_grad=False,
+        )
 
     @staticmethod
     def _allocate_buffers(layer: torch.nn.Module, max_tokens: int) -> None:

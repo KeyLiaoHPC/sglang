@@ -82,6 +82,8 @@ class TreeNode:
         self.last_access_time = get_last_access_time()
 
         self.hit_count = 0
+        # QSA compressed pages ending exactly at this node's group boundary
+        # (one entry per registered page ledger); None on non-boundary nodes.
         self.host_ref_counter = 0
         self.host_mamba_ref_counter = 0
         # store the host indices of KV cache

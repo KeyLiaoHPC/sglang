@@ -143,6 +143,7 @@ from sglang.srt.model_executor.cpu_graph_runner import CPUGraphRunner
 from sglang.srt.model_executor.cuda_graph_runner import (
     CudaGraphRunner,
     DecodeInputBuffers,
+    qwen4_exp_pp_proxy_width,
     set_torch_compile_config,
 )
 from sglang.srt.model_executor.forward_batch_info import (
@@ -150,6 +151,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     ForwardMode,
     PPProxyTensors,
+    sm70_unpad_decode_active,
 )
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
@@ -1348,6 +1350,19 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Remove monkey_patch when linear.py quant remove dependencies with vllm
         monkey_patch_vllm_parallel_state()
 
+        if not self.is_draft_worker:
+            architectures = self.model_config.hf_config.architectures or []
+            is_qwen4_exp = "Qwen4ExpForConditionalGeneration" in architectures
+            if self.server_args.ple_offload_embedding and not is_qwen4_exp:
+                raise ValueError(
+                    "--ple-offload-embedding only supports "
+                    "Qwen4ExpForConditionalGeneration"
+                )
+            if is_qwen4_exp:
+                self.model_config.hf_text_config.ple_offload_embedding = (
+                    self.server_args.ple_offload_embedding
+                )
+
         enable_cpu_backup = self.server_args.enable_weights_cpu_backup or (
             self.is_draft_worker and self.server_args.enable_draft_weights_cpu_backup
         )
@@ -1367,6 +1382,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 self.remote_instance_transfer_engine_weight_info = (
                     self.loader.remote_instance_transfer_engine_weight_info
                 )
+        if (
+            not self.is_draft_worker
+            and self.server_args.ple_offload_embedding
+            and self.device == "cuda"
+        ):
+            torch.cuda.empty_cache()
         # Cache needs to be cleared after loading model weights (in the self.loader.load_model function).
         # To avoid conflict with memory_saver_adapter.region, empty_cache operation is now moved here.
         if _is_npu:
@@ -2461,6 +2482,39 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 "SM70 FlashInfer sampling module failed to load"
             ) from warmup_error
 
+    def _make_eagle_draft_warmup_spec_info(self, num_tokens: int, batch_size: int):
+        """Token-aligned EagleDraftInput for dummy / idle MTP warmup.
+
+        Draft Qwen4 MTP reads ``spec_info.hidden_states``. A None spec_info
+        used to crash warmup; idle ``create_idle_input`` is 0-row and cannot
+        fuse against a 512-token EXTEND.
+        """
+        from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+        hidden_size = int(
+            getattr(self.model_config, "hc_hidden_size", None)
+            or getattr(self.model_config, "spec_hidden_size", None)
+            or self.model_config.hidden_size
+        )
+        topk = int(getattr(self.server_args, "speculative_eagle_topk", None) or 1)
+        return EagleDraftInput(
+            bonus_tokens=torch.zeros(
+                (batch_size,), device=self.device, dtype=torch.int32
+            ),
+            hidden_states=torch.zeros(
+                (num_tokens, hidden_size),
+                device=self.device,
+                dtype=self.model_config.dtype,
+            ),
+            topk_p=torch.zeros(
+                (batch_size, topk), device=self.device, dtype=torch.float32
+            ),
+            topk_index=torch.zeros(
+                (batch_size, topk), device=self.device, dtype=torch.int64
+            ),
+            capture_hidden_mode=CaptureHiddenMode.FULL,
+        )
+
     def _warmup_prefill_kernels_extends(self, warmup_bs: int = 1):
         """Run a single EXTEND-mode forward to warm up FlashInfer prefill kernels,
         Triton index-building kernels, and torch.compile'd functions on SM70.
@@ -2487,6 +2541,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             num_tokens_per_bs=warmup_seq_len,
             cache_loc_dtype=torch.int64,
             enable_mamba_track=False,
+            hc_hidden_size=getattr(self.model_config, "hc_hidden_size", None),
+            qwen4_exp_pp_width=qwen4_exp_pp_proxy_width(self.model_config),
         )
 
         extend_prefix_lens_cpu = [0] * warmup_bs
@@ -2532,7 +2588,11 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             global_dp_buffer_len=None,
             mrope_positions=buffers.mrope_positions,
             spec_algorithm=self.spec_algorithm,
-            spec_info=None,
+            spec_info=(
+                self._make_eagle_draft_warmup_spec_info(num_tokens, warmup_bs)
+                if self.is_draft_worker
+                else None
+            ),
             capture_hidden_mode=CaptureHiddenMode.NULL,
             num_token_non_padded=buffers.num_token_non_padded,
             global_forward_mode=ForwardMode.EXTEND,
@@ -2541,9 +2601,65 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
         self.attn_backend.init_forward_metadata(forward_batch)
 
+        # Dummy EXTEND still runs Qwen4 DP-MoE gather. Passing None here
+        # becomes torch.empty((None, H)) and aborts the warmup.
+        attn_dp_size = (
+            self.server_args.dp_size if self.server_args.enable_dp_attention else 1
+        )
+        attn_dp_size = max(1, int(attn_dp_size))
+        global_num_tokens = [num_tokens] * attn_dp_size
+        global_dp_buffer_len = num_tokens * attn_dp_size
+        global_tokens_t = torch.tensor(
+            global_num_tokens, dtype=torch.int32, device=self.device
+        )
+        # DecodeInputBuffers.create(..., require_mlp_tp_gather=False) allocates
+        # these as shape (1,). LogitsMetadata indexes by attention DP rank, so
+        # DP1 would IndexError and desync the dummy EXTEND collective.
+        buffers.global_num_tokens_gpu = global_tokens_t
+        buffers.global_num_tokens_for_logprob_gpu = global_tokens_t.clone()
+        buffers.seq_lens[:warmup_bs] = warmup_seq_len
+        buffers.seq_lens_cpu[:warmup_bs] = warmup_seq_len
+        forward_batch.global_num_tokens_gpu = buffers.global_num_tokens_gpu
+        forward_batch.global_num_tokens_for_logprob_gpu = (
+            buffers.global_num_tokens_for_logprob_gpu
+        )
+        forward_batch.global_num_tokens_cpu = list(global_num_tokens)
+        forward_batch.global_num_tokens_for_logprob_cpu = list(global_num_tokens)
+        forward_batch.global_dp_buffer_len = global_dp_buffer_len
+        forward_batch.seq_lens = buffers.seq_lens
+        forward_batch.seq_lens_cpu = buffers.seq_lens_cpu
+
         forward_batch.dp_local_start_pos = forward_batch.dp_local_num_tokens = None
-        set_dp_buffer_len(None, num_tokens, False)
+        set_dp_buffer_len(
+            global_dp_buffer_len, num_tokens, False, global_num_tokens
+        )
         set_is_extend_in_batch(False)
+
+        warmup_kwargs = {}
+        if self.server_args.pp_size > 1:
+            pp_width = qwen4_exp_pp_proxy_width(self.model_config)
+            if pp_width is None:
+                pp_width = self.model_config.hidden_size
+            warmup_dtype = self.model_config.dtype
+            warmup_kwargs["pp_proxy_tensors"] = PPProxyTensors(
+                {
+                    "hidden_states": torch.zeros(
+                        (num_tokens, pp_width),
+                        device=self.device,
+                        dtype=warmup_dtype,
+                    ),
+                    "residual_hc": torch.zeros(
+                        (num_tokens, pp_width),
+                        device=self.device,
+                        dtype=warmup_dtype,
+                    ),
+                    "residual_hc_normed": torch.zeros(
+                        (num_tokens, pp_width),
+                        device=self.device,
+                        dtype=warmup_dtype,
+                    ),
+                }
+            )
 
         try:
             torch.get_device_module(self.device).synchronize()
@@ -2554,6 +2670,7 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                         buffers.input_ids,
                         forward_batch.positions,
                         forward_batch,
+                        **warmup_kwargs,
                     )
         except Exception:
             logger.warning(
@@ -2561,6 +2678,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 "(model may use a non-standard attention backend, e.g. hybrid GDN).",
                 exc_info=True,
             )
+            set_dp_buffer_len(0, 0, False, None)
+            set_is_extend_in_batch(False)
 
     def _pre_initialize_flashinfer_allreduce_workspace(self):
         """Pre-initialize flashinfer allreduce fusion workspaces.
@@ -2762,6 +2881,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
             num_tokens_per_bs=num_tokens_per_bs,
             cache_loc_dtype=torch.int64,
             enable_mamba_track=False,
+            hc_hidden_size=getattr(self.model_config, "hc_hidden_size", None),
+            qwen4_exp_pp_width=qwen4_exp_pp_proxy_width(self.model_config),
         )
         buffers.num_token_non_padded[...] = num_tokens
 
@@ -3533,6 +3654,17 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 if self.device == "cpu"
                 else forward_batch.forward_mode.is_cuda_graph
             )
+            # Graph replay skips the eager prepare below. Unpad needs SUM_LEN
+            # token counts and a dummy local row on idle before can_run/replay.
+            unpad_prepared = False
+            if (
+                envs.SGLANG_SM70_UNPAD_DECODE.get()
+                and forward_batch.global_num_tokens_cpu is not None
+                and sm70_unpad_decode_active(forward_batch, self)
+            ):
+                forward_batch.prepare_mlp_sync_batch(self)
+                unpad_prepared = True
+
             can_run_graph = bool(
                 mode_check()
                 and self.graph_runner
@@ -3561,7 +3693,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
 
             # For MLP sync
             if forward_batch.global_num_tokens_cpu is not None:
-                forward_batch.prepare_mlp_sync_batch(self)
+                if not unpad_prepared:
+                    forward_batch.prepare_mlp_sync_batch(self)
             else:
                 forward_batch.prepare_attn_tp_scatter_input(self)
 

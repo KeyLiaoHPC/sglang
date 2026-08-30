@@ -77,6 +77,25 @@ if TYPE_CHECKING:
 _is_npu = is_npu()
 
 
+def sm70_unpad_decode_active(forward_batch: "ForwardBatch", model_runner: "ModelRunner") -> bool:
+    """Qwen4 decode with at least one idle DP. Skip attn-TP / CP align and force SUM_LEN."""
+    if not envs.SGLANG_SM70_UNPAD_DECODE.get():
+        return False
+    model = getattr(model_runner, "model", None)
+    if model is None or not type(model).__name__.startswith("Qwen4Exp"):
+        return False
+    if getattr(forward_batch, "is_extend_in_batch", False):
+        return False
+    mode = getattr(forward_batch, "forward_mode", None)
+    if mode is None or not (mode.is_decode() or mode.is_idle()):
+        return False
+    counts = forward_batch.global_num_tokens_for_logprob_cpu
+    if not counts:
+        return False
+    ints = [int(c) for c in counts]
+    return any(c <= 0 for c in ints) and any(c > 0 for c in ints)
+
+
 class ForwardMode(IntEnum):
     # Extend a sequence. The KV cache of the beginning part of the sequence is already computed (e.g., system prompt).
     # It is also called "prefill" in common terminology.
@@ -312,6 +331,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     mamba_cow_src_indices: Optional[torch.Tensor] = None
     mamba_cow_dst_indices: Optional[torch.Tensor] = None
     mamba_clear_indices: Optional[torch.Tensor] = None
+
+    # Trailing synthetic request rows of a padded CUDA-graph replay. Stamped by
+    # the graph runners for backends whose seq-len fill value is ambiguous
+    # (QSA's fill is 1, a legal real length); None outside replay.
+    num_padding: Optional[int] = None
 
     # For input embeddings
     input_embeds: Optional[torch.Tensor] = None
@@ -769,6 +793,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens_per_dp=num_tokens_per_dp,
         )
 
+    def mamba_track_aligned_lens(self) -> Optional[torch.Tensor]:
+        """Tokens of THIS extend chunk covered by the tracked (extra-buffer) state.
+
+        None when tracking metadata is absent. Masked-off rows hold garbage
+        and are the caller's mask to handle.
+        """
+        if (
+            self.mamba_track_mask is None
+            or self.mamba_track_seqlens is None
+            or self.extend_prefix_lens is None
+        ):
+            return None
+
+        from sglang.srt.server_args import get_global_server_args
+
+        chunk_size = get_global_server_args().mamba_cache_chunk_size
+        lens_to_track = self.mamba_track_seqlens - self.extend_prefix_lens
+        return (lens_to_track // chunk_size) * chunk_size
+
     def merge_mm_inputs(self) -> Optional[MultimodalInputs]:
         """
         Merge all multimodal inputs in the batch into a single MultiModalInputs object.
@@ -984,22 +1027,29 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
         global_num_tokens = self.global_num_tokens_cpu
         sync_group_size = len(global_num_tokens)
+        unpad = sm70_unpad_decode_active(self, model_runner)
         attn_tp_size = get_attention_tp_size()
 
-        for i in range(sync_group_size):
-            # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
-            # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_tp_size)
+        if not unpad:
+            for i in range(sync_group_size):
+                # make sure that the padded length is divisible by attn_tp_size because we may need reduce-scatter across attn_tp dim.
+                # there is no reduce-scatter in LM logprob, so we do not need to adjust the padded length for logprob
+                global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_tp_size)
 
-        # make sure that each rank has the same number of tokens to do collective communication and
-        # we can divide the tokens into 2 * CP chunks for load balance.
-        attn_cp_size = get_attention_cp_size()
-        for i in range(sync_group_size):
-            global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_cp_size * 2)
+            # make sure that each rank has the same number of tokens to do collective communication and
+            # we can divide the tokens into 2 * CP chunks for load balance.
+            attn_cp_size = get_attention_cp_size()
+            for i in range(sync_group_size):
+                global_num_tokens[i] = ceil_align(global_num_tokens[i], attn_cp_size * 2)
 
-        dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
-            self.is_extend_in_batch, global_num_tokens
-        )
+        if unpad:
+            # SUM_LEN all-reduce gather does not tensor_split by attn_tp.
+            # Forcing SUM_LEN keeps [1, 0] as sum=1; MAX_LEN would gather 2.
+            dp_padding_mode = DpPaddingMode.SUM_LEN
+        else:
+            dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
+                self.is_extend_in_batch, global_num_tokens
+            )
         self.dp_padding_mode = dp_padding_mode
 
         if dp_padding_mode.is_max_len():
@@ -1019,12 +1069,17 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             num_tokens = global_num_tokens[0]
 
         self.global_dp_buffer_len = buffer_len
+        # Idle unpad keeps one dummy local row so CUDA-graph locals stay 1-row.
+        local_buf = num_tokens
+        if unpad and local_buf <= 0:
+            local_buf = 1
         set_dp_buffer_len(
-            buffer_len, num_tokens, dp_padding_mode.is_max_len(), global_num_tokens
+            buffer_len, local_buf, dp_padding_mode.is_max_len(), global_num_tokens
         )
         set_is_extend_in_batch(self.is_extend_in_batch)
 
         bs = self.batch_size
+        pad_tokens = num_tokens
 
         if (
             self.forward_mode.is_decode()
@@ -1050,13 +1105,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     bs = self.batch_size = (
                         num_tokens // self.spec_info.num_tokens_per_req
                     )
+                elif unpad and num_tokens <= 0:
+                    bs = self.batch_size = 1
+                    pad_tokens = 1
                 else:
                     bs = self.batch_size = num_tokens
         elif self.forward_mode.is_extend():
             self.extend_num_tokens = num_tokens
 
         # padding
-        self._pad_inputs_to_size(model_runner, num_tokens, bs)
+        self._pad_inputs_to_size(model_runner, pad_tokens, bs)
         self.global_num_tokens_cpu = global_num_tokens
         global_num_tokens_pinned = torch.tensor(global_num_tokens, pin_memory=True)
         self.global_num_tokens_gpu.copy_(global_num_tokens_pinned, non_blocking=True)
@@ -1362,9 +1420,21 @@ def _clamp_position_native(seq_lens):
 
 
 if is_cuda() or is_hip():
-    from sglang.jit_kernel.clamp_position import clamp_position_cuda
+    try:
+        import torch as _torch
 
-    clamp_position = clamp_position_cuda
+        _sm70 = (
+            _torch.cuda.is_available()
+            and _torch.cuda.get_device_capability(0) == (7, 0)
+        )
+    except Exception:
+        _sm70 = False
+    if _sm70:
+        clamp_position = _clamp_position_native
+    else:
+        from sglang.jit_kernel.clamp_position import clamp_position_cuda
+
+        clamp_position = clamp_position_cuda
 else:
     clamp_position = _clamp_position_native
 
