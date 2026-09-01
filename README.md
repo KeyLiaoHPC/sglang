@@ -1,3 +1,34 @@
+**Notes on 2026-09-01 by KeyLiaoHPC**
+
+Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4). Max concurrency at 4; do not add graph sizes above 4. Prefill is serialized (`--prefill-max-requests 1`); decode/verify still run up to 4 in flight.
+
+Measured on this recipe:
+
+- Concurrency 1 / 2 / 4, short prompt (about 256 input / 128 output tokens): decode **64 / 84 / 132 tok/s**.
+- Concurrency 1 at about 40k context: decode about **50 tok/s** (peaks near 66).
+- Prefill from first-token time: about **3.2k / 3.1k / 2.4k tok/s** at 8k / 32k / 197k.
+- Longest passing chat context: **208k** tokens (207944 measured; KV pool 213760).
+- Tool-call parser on; 20-argument calls and 8k/32k tool turns passed. `--enable-multimodal` is in the command; no separate image-accuracy suite was run.
+- Well functional in my daily coding and analysis work with OpenCode, OpenWebUI, pi, zoo and the Hermes agent.
+
+Startup is the flat script [scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh](scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh). Change the paths for your machine. Stop with `fuser -k 8000/tcp` only (never `pkill -f`). There is also a script for BF16 weight ONLY FOR EXPERIMENT. The variability and tailed latency in allreduce leads to heavy performance degradation when using 16 V100s for serving a single model.
+
+```bash
+export CUDA_HOME=/path/to/cuda
+export HPCX_ENV_SCRIPT=/path/to/hpcx/init/script
+export SGLANG_VENV=/path/to/sglang-venv
+export MODEL_PATH=/path/to/Qwen3.8-Flash-Next-FP8
+export CHAT_TEMPLATE=/path/to/chat_template.jinja # I suggest, and have embbeded froggeric's V22.4 customize template for Qwen series. Feel free to use any other templates.
+export CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+
+export NCCL_P2P_LEVEL=NVL
+export SGLANG_SM70_FP8_MOE=1
+export SGLANG_ENABLE_SPEC_V2=1
+export SGLANG_QSA_SM70_FA_V100=1
+
+bash scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh
+```
+
 **Notes on 2026-08-19 by KeyLiaoHPC**
 
 Forked from haohervchb/sglang-V100. I added DFlash2 support for Qwen3.8-27B, taking Z-Lab's Qwen3.8-27B-DFlash as the draft model. More optimization and verifications are on progress.
@@ -51,35 +82,6 @@ exec sglang serve \
 
 ```
 
-**Notes on 2026-09-01 by KeyLiaoHPC**
-
-Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4). Cap concurrency at 4; do not add graph sizes above 4. Prefill is serialized (`--prefill-max-requests 1`); decode/verify still run up to 4 in flight.
-
-Measured on this recipe:
-
-- Concurrency 1 / 2 / 4, short prompt (about 256 input / 128 output tokens): decode **64 / 84 / 132 tok/s**.
-- Concurrency 1 at about 40k context: decode about **50 tok/s** (peaks near 66).
-- Prefill from first-token time: about **3.2k / 3.1k / 2.4k tok/s** at 8k / 32k / 197k.
-- Longest passing chat context: **208k** tokens (207944 measured; KV pool 213760).
-- Tool-call parser on; 20-argument calls and 8k/32k tool turns passed. `--enable-multimodal` is in the command; no separate image-accuracy suite was run.
-
-Startup is the flat script [scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh](scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh). Change the paths for your machine. Stop with `fuser -k 8000/tcp` only (never `pkill -f`).
-
-```bash
-export CUDA_HOME=/path/to/cuda
-export HPCX_ENV_SCRIPT=/path/to/hpcx/init/script
-export SGLANG_VENV=/path/to/sglang-venv
-export MODEL_PATH=/path/to/Qwen3.8-Flash-Next-FP8
-export CHAT_TEMPLATE=/path/to/chat_template_qwen_v22.4.jinja
-export CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
-
-export NCCL_P2P_LEVEL=NVL
-export SGLANG_SM70_FP8_MOE=1
-export SGLANG_ENABLE_SPEC_V2=1
-export SGLANG_QSA_SM70_FA_V100=1
-
-bash scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh
-```
 
 ## ===========================================
 Original README.md
