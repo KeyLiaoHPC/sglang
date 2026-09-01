@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from sglang.srt.configs.model_config import (
+    dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     is_deepseek_dsa,
     is_deepseek_v4,
@@ -179,7 +180,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 element_size = torch._utils._element_size(
                     DSATokenToKVPool.index_k_with_scale_buffer_dtype
                 )
-                cell_size += indexer_size_per_token * num_layers * element_size
+                hf = model_config.hf_config
+                start = getattr(mr, "start_layer", 0)
+                n_indexer = sum(
+                    1
+                    for i in range(num_layers)
+                    if not dsa_layer_skips_topk(hf, start + i)
+                )
+                cell_size += indexer_size_per_token * n_indexer * element_size
         else:
             cell_size = (
                 model_config.get_num_kv_heads(tp_size)

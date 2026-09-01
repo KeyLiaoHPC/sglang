@@ -210,6 +210,11 @@ class Envs:
     # Packed QSA decode on sm70: flash_attn_v100 WMMA after KV gather.
     # Off restores packed_varlen_attention_triton. Non-sm70 is unaffected.
     SGLANG_QSA_SM70_FA_V100 = EnvBool(True)
+    # Kill-switch for Qwen4-Exp MTP QSA index-share (draft decode reuses
+    # draft-extend selection). Checkpoint default stays on; this only
+    # disables the worker hook. --json-model-override-args top-level
+    # index_share_for_mtp_iteration also wins over nested text_config.
+    SGLANG_DISABLE_QSA_MTP_INDEX_SHARE = EnvBool(False)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
 
@@ -566,6 +571,9 @@ class Envs:
     # Upstream keeps the prefetch stream for sm80+ because an idle DP rank
     # never consumes it; a single-DP sm70 serve has no idle ranks.
     SGLANG_SM70_PLE_PREFETCH = EnvBool(False)
+    # Isolation: Triton grouped Gemma RMSNorm on sm70 instead of torch decompose.
+    # Off in published v2rc4. Sibling 31251 turns it on.
+    SGLANG_SM70_TRITON_GROUPED_GEMMA_RMSNORM = EnvBool(False)
     # Which SM70 block-FP8 MoE kernel to run: "auto", "turbomind", or "triton".
     # auto picks the TurboMind grouped s884 GEMM when the extension loads and
     # otherwise falls back to the Triton software-decode path. "triton" is the

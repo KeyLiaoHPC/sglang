@@ -2260,6 +2260,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         start_layer: Optional[int] = None,
         end_layer: Optional[int] = None,
         index_buf_size: Optional[int] = None,
+        skip_topk_layers: Optional[List[bool]] = None,
     ):
 
         override_dim = (
@@ -2288,6 +2289,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
         # num head == 1 and head dim == 128 for index_k in DSA
         assert index_head_dim == 128
 
+        self.skip_topk_layers = (
+            list(skip_topk_layers)
+            if skip_topk_layers is not None
+            else [False] * layer_num
+        )
+        assert len(self.skip_topk_layers) == layer_num
+
         if _is_hip:
             if aiter_can_use_preshuffle_paged_mqa():
                 assert (
@@ -2304,6 +2312,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
             if self.custom_mem_pool
             else nullcontext()
         ):
+            page_cols = self.page_size * (
+                index_head_dim + index_head_dim // self.quant_block_size * 4
+            )
+            num_pages = (index_buf_size + page_size + 1) // self.page_size
             self.index_k_with_scale_buffer = [
                 torch.zeros(
                     # Layout:
@@ -2312,17 +2324,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
                     #     data: for page i,
                     #         * buf[i, :page_size * head_dim] for fp8 data
                     #         * buf[i, page_size * head_dim:].view(float32) for scale
-                    (
-                        (index_buf_size + page_size + 1) // self.page_size,
-                        self.page_size
-                        * (
-                            index_head_dim + index_head_dim // self.quant_block_size * 4
-                        ),
-                    ),
+                    # Skip-topk layers (8cc112d48) get a 0-row placeholder so
+                    # ``buffer`` stays layer-aligned without indexer KV bytes.
+                    (0 if self.skip_topk_layers[i] else num_pages, page_cols),
                     dtype=self.index_k_with_scale_buffer_dtype,
                     device=device,
                 )
-                for _ in range(layer_num)
+                for i in range(layer_num)
             ]
         self._finalize_allocation_log(size)
 
@@ -2419,6 +2427,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
         page_chunk_size = max(1, chunk_size // self.page_size)
         for layer_id in range(self.layer_num):
             index_k_cpu.append([])
+            if self.index_k_with_scale_buffer[layer_id].shape[0] == 0:
+                continue
             for i in range(0, len(page_indices), page_chunk_size):
                 chunk_page_indices = page_indices[i : i + page_chunk_size]
                 idx_cpu = self.index_k_with_scale_buffer[layer_id][
@@ -2438,12 +2448,14 @@ class DSATokenToKVPool(MLATokenToKVPool):
         chunk_size = self.cpu_offloading_chunk_size
         page_chunk_size = max(1, chunk_size // self.page_size)
         for layer_id in range(self.layer_num):
+            if self.index_k_with_scale_buffer[layer_id].shape[0] == 0:
+                continue
             for i in range(0, len(page_indices), page_chunk_size):
                 chunk_page_indices = page_indices[i : i + page_chunk_size]
                 idx_cpu = index_k_cpu[layer_id][i // page_chunk_size]
                 assert idx_cpu.shape[0] == len(chunk_page_indices)
                 idx_chunk = idx_cpu.to(
-                    self.index_k_with_scale_buffer[0].device, non_blocking=True
+                    self.index_k_with_scale_buffer[layer_id].device, non_blocking=True
                 )
                 self.index_k_with_scale_buffer[layer_id][chunk_page_indices] = idx_chunk
         torch.cuda.synchronize()
@@ -2456,7 +2468,12 @@ class DSATokenToKVPool(MLATokenToKVPool):
             self.index_k_with_scale_buffer[i].nbytes for i in range(self.layer_num)
         ]
         item_lens = [
-            self.index_k_with_scale_buffer[i][0].nbytes for i in range(self.layer_num)
+            (
+                0
+                if self.index_k_with_scale_buffer[i].shape[0] == 0
+                else self.index_k_with_scale_buffer[i][0].nbytes
+            )
+            for i in range(self.layer_num)
         ]
         return data_ptrs, data_lens, item_lens
 

@@ -60,23 +60,63 @@ def can_use_sm70_fp8_moe(
     return torch.cuda.get_device_capability() == (7, 0)
 
 
+def _candidate_ops_paths() -> list[Path]:
+    """Resolve the TurboMind extension without requiring it in the first PYTHONPATH tree.
+
+    Dest-dev checkouts rsync python/ without gitignored ``*.so``. Isolation (or
+    another PYTHONPATH entry) may still hold ``_sm70_turbomind_v100.so``.
+    """
+    paths: list[Path] = []
+    env = os.environ.get("SGLANG_SM70_TURBOMIND_OPS_PATH")
+    if env:
+        paths.append(Path(env))
+    paths.append(_DEFAULT_OPS_PATH)
+    for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        paths.append(Path(entry) / "sglang" / "jit_kernel" / "_sm70_turbomind_v100.so")
+    seen: set[str] = set()
+    ordered: list[Path] = []
+    for path in paths:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(path)
+    return ordered
+
+
 def _load_ops() -> bool:
     global _OPS_AVAILABLE, _OPS_LOAD_ATTEMPTED
     if _OPS_LOAD_ATTEMPTED:
         return _OPS_AVAILABLE
     _OPS_LOAD_ATTEMPTED = True
-    ops_path = Path(os.environ.get("SGLANG_SM70_TURBOMIND_OPS_PATH", _DEFAULT_OPS_PATH))
-    try:
-        torch.ops.load_library(str(ops_path))
-        ops = torch.ops.sglang_sm70_turbomind
-        missing = [name for name in _REQUIRED_OPS if not hasattr(ops, name)]
-        if missing:
-            raise RuntimeError(f"missing operators: {', '.join(missing)}")
-    except Exception as exc:
-        logger.warning("SM70 TurboMind FP8 MoE operators unavailable: %s", exc)
-        return False
-    _OPS_AVAILABLE = True
-    return True
+    last_exc: Optional[BaseException] = None
+    for ops_path in _candidate_ops_paths():
+        if not ops_path.is_file():
+            continue
+        try:
+            torch.ops.load_library(str(ops_path))
+            ops = torch.ops.sglang_sm70_turbomind
+            missing = [name for name in _REQUIRED_OPS if not hasattr(ops, name)]
+            if missing:
+                raise RuntimeError(f"missing operators: {', '.join(missing)}")
+        except Exception as exc:
+            last_exc = exc
+            logger.warning(
+                "SM70 TurboMind FP8 MoE operators unavailable at %s: %s",
+                ops_path,
+                exc,
+            )
+            continue
+        logger.info("Loaded SM70 TurboMind FP8 MoE operators from %s", ops_path)
+        _OPS_AVAILABLE = True
+        return True
+    logger.warning(
+        "SM70 TurboMind FP8 MoE operators unavailable: %s",
+        last_exc or "no _sm70_turbomind_v100.so on SGLANG_SM70_TURBOMIND_OPS_PATH, in-tree jit_kernel, or PYTHONPATH",
+    )
+    return False
 
 
 def sm70_fp8_moe_backend() -> str:

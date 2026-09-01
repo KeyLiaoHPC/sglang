@@ -98,8 +98,24 @@ logger = logging.getLogger(__name__)
 
 def _qsa_index_share_requested(hf_config) -> bool:
     """--json-model-override-args writes top-level hf_config attributes, while
-    checkpoint configs carry the flag on the nested text_config; read both."""
-    text_config = getattr(hf_config, "text_config", hf_config)
+    checkpoint configs carry the flag on the nested text_config; read both.
+
+    Nested text_config must not shadow a top-level override: a previous
+    reader preferred text_config, so
+    ``--json-model-override-args '{"index_share_for_mtp_iteration": false}'``
+    never disabled sharing.
+    """
+    if envs.SGLANG_DISABLE_QSA_MTP_INDEX_SHARE.get():
+        return False
+    text_config = getattr(hf_config, "text_config", None)
+    if (
+        text_config is not None
+        and text_config is not hf_config
+        and hasattr(hf_config, "index_share_for_mtp_iteration")
+    ):
+        return bool(hf_config.index_share_for_mtp_iteration)
+    if text_config is None:
+        text_config = hf_config
     return bool(
         getattr(
             text_config,

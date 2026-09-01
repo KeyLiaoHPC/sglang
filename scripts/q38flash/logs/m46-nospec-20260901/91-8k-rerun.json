@@ -1,0 +1,33 @@
+{
+  "port": 31249,
+  "ctx_lens": [
+    8192
+  ],
+  "osl": 64,
+  "points": [
+    {
+      "isl_target": 8192,
+      "osl_target": 64,
+      "prefill": {
+        "wall_s": 2.78,
+        "prompt_tokens": 9621,
+        "completion_tokens": 1,
+        "cached_tokens": 0,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "input_tok_s": 3460.79
+      },
+      "decode_cached": {
+        "wall_s": 2.394,
+        "prompt_tokens": 9621,
+        "completion_tokens": 64,
+        "cached_tokens": 9600,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "output_tok_s": 26.73
+      }
+    }
+  ],
+  "decode_output_tok_s_median": 26.73,
+  "note": "prefill = flush + generate(max_new=1); decode = same prompt max_new=OSL (radix hit). Optimize against these, not 58 ISL256/OSL128."
+}

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from sglang.srt.configs.model_config import (
+    dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     is_deepseek_dsa,
     is_deepseek_v4,
@@ -605,6 +606,11 @@ class ModelRunnerKVCacheMixin:
                 pool_kwargs["host_to_device_ratio"] = parse_hisparse_config(
                     self.server_args
                 ).host_to_device_ratio
+            hf = self.model_config.hf_config
+            pool_kwargs["skip_topk_layers"] = [
+                dsa_layer_skips_topk(hf, self.start_layer + i)
+                for i in range(self.num_effective_layers)
+            ]
             self.token_to_kv_pool = PoolCls(
                 self.max_total_num_tokens,
                 page_size=self.page_size,

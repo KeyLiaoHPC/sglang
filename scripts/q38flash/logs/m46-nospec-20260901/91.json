@@ -1,0 +1,79 @@
+{
+  "port": 31249,
+  "ctx_lens": [
+    8192,
+    32768,
+    65536
+  ],
+  "osl": 64,
+  "points": [
+    {
+      "isl_target": 8192,
+      "osl_target": 64,
+      "prefill": {
+        "wall_s": 2.808,
+        "prompt_tokens": 9621,
+        "completion_tokens": 1,
+        "cached_tokens": 0,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "input_tok_s": 3426.28
+      },
+      "decode_cached": {
+        "wall_s": 5.098,
+        "prompt_tokens": 9621,
+        "completion_tokens": 64,
+        "cached_tokens": 9600,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "output_tok_s": 12.55
+      }
+    },
+    {
+      "isl_target": 32768,
+      "osl_target": 64,
+      "prefill": {
+        "wall_s": 11.409,
+        "prompt_tokens": 38294,
+        "completion_tokens": 1,
+        "cached_tokens": 0,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "input_tok_s": 3356.47
+      },
+      "decode_cached": {
+        "wall_s": 2.497,
+        "prompt_tokens": 38294,
+        "completion_tokens": 64,
+        "cached_tokens": 38272,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "output_tok_s": 25.63
+      }
+    },
+    {
+      "isl_target": 65536,
+      "osl_target": 64,
+      "prefill": {
+        "wall_s": 24.746,
+        "prompt_tokens": 76521,
+        "completion_tokens": 1,
+        "cached_tokens": 0,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "input_tok_s": 3092.26
+      },
+      "decode_cached": {
+        "wall_s": 2.659,
+        "prompt_tokens": 76521,
+        "completion_tokens": 64,
+        "cached_tokens": 76480,
+        "spec_accept_length": null,
+        "spec_accept_rate": null,
+        "output_tok_s": 24.07
+      }
+    }
+  ],
+  "decode_output_tok_s_median": 24.07,
+  "note": "prefill = flush + generate(max_new=1); decode = same prompt max_new=OSL (radix hit). Optimize against these, not 58 ISL256/OSL128."
+}

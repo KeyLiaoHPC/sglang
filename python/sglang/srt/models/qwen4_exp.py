@@ -606,6 +606,22 @@ class Qwen4ExpPLEGroupedNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # sm70 tvm_ffi JIT of grouped_gemma_rmsnorm fails (CHECK_HOST / FunctionInfo).
+        from sglang.srt.environ import envs
+
+        use_triton = (
+            envs.SGLANG_SM70_TRITON_GROUPED_GEMMA_RMSNORM.get()
+            and x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and self.group_size is not None
+        )
+        if use_triton:
+            from sglang.srt.layers.triton_ops.grouped_gemma_rmsnorm import (
+                grouped_gemma_rmsnorm_triton,
+            )
+
+            return grouped_gemma_rmsnorm_triton(
+                x, self.weight, self.group_size, self.eps
+            )
         use_jit = (
             self._jit_group_size is not None
             and x.is_cuda

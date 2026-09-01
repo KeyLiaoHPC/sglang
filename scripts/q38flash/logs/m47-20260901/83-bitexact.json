@@ -1,0 +1,13 @@
+{
+  "port": 31250,
+  "prompt": "The capital of France is",
+  "osl": 32,
+  "text_a": " Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Portugal is Lisbon. The capital",
+  "text_b": " Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of Portugal is Lisbon. The capital",
+  "tokens_match": true,
+  "cached_b": 0,
+  "prompt_tokens_b": 5,
+  "spec_accept_length_a": 2.2857142857142856,
+  "spec_accept_length_b": 2.1333333333333333,
+  "paris_a": true
+}
