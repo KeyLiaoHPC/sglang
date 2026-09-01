@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Qwen3.8-Flash-Next FP8 v2 RC4 — v2rc3 plus TurboMind MoE load + MTP nonshare.
-# 8x V100-SXM3, default GPU 0-7 / NUMA 0, TP8+EP8, EAGLE 3/1/4.
-# Stop with: fuser -k ${PORT}/tcp   (never pkill -f)
-# Unset NUMA_NODES to let sglang detect affinity.
+# Qwen3.8-Flash-Next FP8 v2 RC4 — portable one-file launcher.
+# 8x V100, default GPU 0-7 / NUMA 0, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4.
+# TurboMind grouped FP8 MoE + MTP QSA index-share off + compiled HC RMSNorm.
+# Site paths come from the environment. Stop with: fuser -k ${PORT}/tcp
+# (never pkill -f). Unset NUMA_NODES to let sglang detect affinity.
 # Source HPCX/venv before `set -u`: hpcx-init.sh may read unbound plugin flags.
 
 export HPCX_ENV_SCRIPT="${HPCX_ENV_SCRIPT:-/path/to/hpcx/init/script}"
@@ -31,6 +32,7 @@ export SGLANG_USE_ATTN_TP_NGRAM=1
 export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
 export SGLANG_SM70_FP16_MOE="${SGLANG_SM70_FP16_MOE:-0}"
 export SGLANG_SM70_FP8_MOE="${SGLANG_SM70_FP8_MOE:-1}"
+export SGLANG_SM70_FP8_MOE_BACKEND="${SGLANG_SM70_FP8_MOE_BACKEND:-auto}"
 export SGLANG_ENABLE_SPEC_V2="${SGLANG_ENABLE_SPEC_V2:-1}"
 export SGLANG_MOE_BLOCK_M="${SGLANG_MOE_BLOCK_M:-16}"
 export SGLANG_MOE_BLOCK_N="${SGLANG_MOE_BLOCK_N:-128}"
@@ -38,7 +40,9 @@ export SGLANG_MOE_BLOCK_K="${SGLANG_MOE_BLOCK_K:-128}"
 export SGLANG_QSA_SM70_FA_V100="${SGLANG_QSA_SM70_FA_V100:-1}"
 export SGLANG_SM70_UNPAD_DECODE="${SGLANG_SM70_UNPAD_DECODE:-0}"
 export SGLANG_SM70_PLE_PREFETCH="${SGLANG_SM70_PLE_PREFETCH:-0}"
-# MTP draft decode re-runs the QSA indexer instead of reusing draft-extend selection.
+export SGLANG_SM70_TRITON_GROUPED_GEMMA_RMSNORM="${SGLANG_SM70_TRITON_GROUPED_GEMMA_RMSNORM:-0}"
+export SGLANG_SM70_COMPILE_HC_NORM="${SGLANG_SM70_COMPILE_HC_NORM:-1}"
+export SGLANG_SM70_HC_GEMM_AUTOTUNE="${SGLANG_SM70_HC_GEMM_AUTOTUNE:-0}"
 export SGLANG_DISABLE_QSA_MTP_INDEX_SHARE="${SGLANG_DISABLE_QSA_MTP_INDEX_SHARE:-1}"
 unset SGLANG_SM70_UNPAD_GRAPH_KEYS
 
@@ -59,6 +63,19 @@ fi
 
 set -Eeuo pipefail
 
+printf "v2rc4: GPU %s NUMA [%s] port %s\n" "${CUDA_VISIBLE_DEVICES}" "${NUMA_NODES}" "${PORT}"
+printf "v2rc4: FP8_MOE=%s BACKEND=%s MTP_INDEX_SHARE_OFF=%s SPEC_V2=%s COMPILE_HC_NORM=%s\n" \
+  "${SGLANG_SM70_FP8_MOE}" \
+  "${SGLANG_SM70_FP8_MOE_BACKEND}" \
+  "${SGLANG_DISABLE_QSA_MTP_INDEX_SHARE}" \
+  "${SGLANG_ENABLE_SPEC_V2}" \
+  "${SGLANG_SM70_COMPILE_HC_NORM}"
+printf "v2rc4: off PLE_PREFETCH=%s TRITON_RMSNORM=%s HC_GEMM_AUTOTUNE=%s UNPAD=%s\n" \
+  "${SGLANG_SM70_PLE_PREFETCH}" \
+  "${SGLANG_SM70_TRITON_GROUPED_GEMMA_RMSNORM}" \
+  "${SGLANG_SM70_HC_GEMM_AUTOTUNE}" \
+  "${SGLANG_SM70_UNPAD_DECODE}"
+
 _NUMA_ARGS=()
 if [[ -n "${NUMA_NODES}" ]]; then
   # shellcheck disable=SC2206
@@ -67,7 +84,7 @@ fi
 
 if command -v ss >/dev/null 2>&1; then
   if ss -ltn "( sport = :${PORT} )" 2>/dev/null | grep -q LISTEN; then
-    printf 'port %s already in use. Stop with: fuser -k %s/tcp\n' "${PORT}" "${PORT}" >&2
+    printf "port %s already in use. Stop with: fuser -k %s/tcp\n" "${PORT}" "${PORT}" >&2
     exit 1
   fi
 fi
@@ -94,7 +111,8 @@ exec sglang serve \
   --speculative-algorithm EAGLE \
   --speculative-num-steps 3 \
   --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
+  --speculative-num-draft-tokens 3 \
   --max-running-requests 4 \
+  --context-length 208000 \
   --prefill-max-requests 1 \
   "$@"

@@ -5,7 +5,32 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_triton import fused_hc_mix, fused_hc_mix_supported
+
+
+def _grouped_gemma_rmsnorm_eager(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    variance_epsilon: float,
+    group_size: Optional[int],
+) -> torch.Tensor:
+    input_dtype = x.dtype
+    x_float = x.float()
+    if group_size is None:
+        variance = x_float.pow(2).mean(dim=-1, keepdim=True)
+        x_norm = x_float * torch.rsqrt(variance + variance_epsilon)
+    else:
+        x_grouped = x_float.reshape(
+            *x_float.shape[:-1],
+            x_float.shape[-1] // group_size,
+            group_size,
+        )
+        variance = x_grouped.pow(2).mean(dim=-1, keepdim=True)
+        x_norm = (
+            x_grouped * torch.rsqrt(variance + variance_epsilon)
+        ).flatten(-2)
+    return (x_norm * (1.0 + weight.float())).to(input_dtype)
 
 
 class HyperConnectionConfig(msgspec.Struct, frozen=True):
@@ -37,6 +62,13 @@ class GroupedGemmaRMSNorm(nn.Module):
         self._jit_group_size = (
             effective_group_size if effective_group_size % 512 == 0 else None
         )
+        self._compiled_norm = None
+        if (
+            envs.SGLANG_SM70_COMPILE_HC_NORM.get()
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability(0)[0] == 7
+        ):
+            self._compiled_norm = torch.compile(_grouped_gemma_rmsnorm_eager)
 
     def _weight_loader(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
         assert param.size() == loaded_weight.size()
@@ -57,22 +89,13 @@ class GroupedGemmaRMSNorm(nn.Module):
             return grouped_gemma_rmsnorm(
                 x, self.weight, self._jit_group_size, self.variance_epsilon
             )
-        input_dtype = x.dtype
-        x_float = x.float()
-        if self.group_size is None:
-            variance = x_float.pow(2).mean(dim=-1, keepdim=True)
-            x_norm = x_float * torch.rsqrt(variance + self.variance_epsilon)
-        else:
-            x_grouped = x_float.reshape(
-                *x_float.shape[:-1],
-                x_float.shape[-1] // self.group_size,
-                self.group_size,
+        if self._compiled_norm is not None:
+            return self._compiled_norm(
+                x, self.weight, self.variance_epsilon, self.group_size
             )
-            variance = x_grouped.pow(2).mean(dim=-1, keepdim=True)
-            x_norm = (
-                x_grouped * torch.rsqrt(variance + self.variance_epsilon)
-            ).flatten(-2)
-        return (x_norm * (1.0 + self.weight.float())).to(input_dtype)
+        return _grouped_gemma_rmsnorm_eager(
+            x, self.weight, self.variance_epsilon, self.group_size
+        )
 
 
 class HyperConnectionBase(nn.Module):
@@ -151,8 +174,6 @@ class GatedResidual(HyperConnectionBase):
                 device=torch.cuda.current_device(),
                 dtype=config.params_dtype,
             )
-            from sglang.srt.environ import envs
-
             lowrank = self.config.hc_lowrank
             self._jit_mix_ok = (
                 envs.SGLANG_HC_MIX_CUDA.get()
@@ -183,8 +204,6 @@ class GatedResidual(HyperConnectionBase):
                 and (self.hc_count * self.hidden_size) % 2048 == 0
                 and torch.cuda.get_device_capability(0)[0] >= 8
             )
-            from sglang.srt.environ import envs
-
             vecs = self.hc_count * self.hidden_size // 8
             self._split_combine_ok = (
                 envs.SGLANG_HC_COMBINE_SPLIT.get()
@@ -233,8 +252,11 @@ class GatedResidual(HyperConnectionBase):
             )
             return (R + injection).flatten(-2)
 
-        self._mix_compute = torch.compile(_mix_compute)
-        self._combine_compute = torch.compile(_combine_compute)
+        compile_kw = {}
+        if envs.SGLANG_SM70_HC_GEMM_AUTOTUNE.get():
+            compile_kw["mode"] = "max-autotune-no-cudagraphs"
+        self._mix_compute = torch.compile(_mix_compute, **compile_kw)
+        self._combine_compute = torch.compile(_combine_compute, **compile_kw)
 
     def _align_compute_weights(self, dtype: torch.dtype) -> None:
         """Convert GR Linear weights once if they still hold checkpoint BF16."""

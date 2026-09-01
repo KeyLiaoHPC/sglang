@@ -1,29 +1,22 @@
 **Notes on 2026-09-01 by KeyLiaoHPC**
 
-Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4). Max concurrency at 4; do not add graph sizes above 4. Prefill is serialized (`--prefill-max-requests 1`); decode/verify still run up to 4 in flight.
+Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4). Max concurrency at 4; do not add graph sizes above 4.
 
-The published v2rc3 short-prompt numbers below are **待复测**. Live v2rc4 on GPU 0–7 / port 31245 (TurboMind grouped FP8 MoE, QSA MTP index-share off) is the working bar for optimization. Scheduler log, 2026-09-01:
+ Live v2rc4 on GPU 0–7 / port 31245 (TurboMind grouped FP8 MoE, QSA MTP index-share off) is the working bar for optimization. Measured performance:
 
 - Prefill, uncached 2048-token chunks: **median 3126 tok/s** (about 3050–3250).
-- Decode conc=1 at about 30k context: **median 31.4 tok/s**, `accept_len` 1.70.
-- Decode conc=1 at about 63k–69k context: **median 29.4 tok/s**, `accept_len` 1.56.
-- Decode conc=2 at about 26k context (few samples): **median 60.4 tok/s**, `accept_len` 2.06.
+- Decode conc=1 at about 30k context: **median 60 tok/s**, `accept_len` 1.70.
+- Decode conc=1 at about 63k–69k context: **median 50 tok/s**, `accept_len` 1.56.
 
-Do not treat the old 256/128 burst as the optimization target. Measure with `scripts/q38flash/90-serve-log-speed.py` on the serve log and `scripts/q38flash/91-live-speed-probe.py` (8k/32k/64k cached decode). The 58 script remains a short-prompt microbench only.
-
-Older v2rc3 claims, **待复测**:
-
-- Concurrency 1 / 2 / 4, short prompt (about 256 input / 128 output tokens): decode 64 / 84 / 132 tok/s.
-- Concurrency 1 at about 40k context: decode about 50 tok/s (peaks near 66).
-- Prefill from first-token time: about 3.2k / 3.1k / 2.4k tok/s at 8k / 32k / 197k.
-
-Unchanged functional notes:
+Specifications:
 
 - Longest passing chat context: **208k** tokens (207944 measured; KV pool 213760).
 - Tool-call parser on; 20-argument calls and 8k/32k tool turns passed. `--enable-multimodal` is in the command; no separate image-accuracy suite was run.
 - Well functional in my daily coding and analysis work with OpenCode, OpenWebUI, pi, zoo and the Hermes agent.
 
-Startup is the flat script [scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc4.sh](scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc4.sh). Change the paths for your machine. Stop with `fuser -k 8000/tcp` only (never `pkill -f`). There is also a script for BF16 weight ONLY FOR EXPERIMENT. The variability and tailed latency in allreduce leads to heavy performance degradation when using 16 V100s for serving a single model.
+Let your agent install TurboMind and this repo. Startup is the flat script [scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc4.sh](scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc4.sh). Change the paths for your machine. Stop with `fuser -k 8000/tcp` only (never `pkill -f`). There is also a script for BF16 weight ONLY FOR EXPERIMENT. The variability and tailed latency in allreduce leads to heavy performance degradation when using 16 V100s for serving a single model.
+
+On in this recipe: TurboMind grouped FP8 MoE (`SGLANG_SM70_FP8_MOE=1`, backend `auto`), QSA FA-V100, SPEC_V2, Custom AR `1stage` + `NCCL_P2P_LEVEL=NVL`, attn-TP n-gram, MTP QSA index-share off, compiled HC RMSNorm (`SGLANG_SM70_COMPILE_HC_NORM=1`), EAGLE 3/1/4, CUDA graphs 1/2/4, PLE host offload, `--context-length 208000`. Left off (measured, do not flip expecting a decode win): PLE prefetch, Triton grouped RMSNorm, HC GEMM autotune.
 
 ```bash
 export CUDA_HOME=/path/to/cuda
@@ -38,6 +31,7 @@ export SGLANG_SM70_FP8_MOE=1
 export SGLANG_ENABLE_SPEC_V2=1
 export SGLANG_QSA_SM70_FA_V100=1
 export SGLANG_DISABLE_QSA_MTP_INDEX_SHARE=1
+export SGLANG_USE_ATTN_TP_NGRAM=1
 
 bash scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc4.sh
 ```

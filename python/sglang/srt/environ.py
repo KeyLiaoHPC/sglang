@@ -572,8 +572,16 @@ class Envs:
     # never consumes it; a single-DP sm70 serve has no idle ranks.
     SGLANG_SM70_PLE_PREFETCH = EnvBool(False)
     # Isolation: Triton grouped Gemma RMSNorm on sm70 instead of torch decompose.
-    # Off in published v2rc4. Sibling 31251 turns it on.
+    # Off in published v2rc4 (M51 decode regression).
     SGLANG_SM70_TRITON_GROUPED_GEMMA_RMSNORM = EnvBool(False)
+    # Isolation: torch.compile the GroupedGemmaRMSNorm eager fallback on sm70
+    # (JIT grouped kernel is sm80+). Code default off; the v2rc4 one-key
+    # exports 1 (M55 decode kernel cut; user override of the M55 token gate).
+    SGLANG_SM70_COMPILE_HC_NORM = EnvBool(False)
+    # Isolation: torch.compile HC mix/combine with max-autotune-no-cudagraphs
+    # so inductor picks Triton GEMM instead of cublasLt splitK at decode size.
+    # Must use -no-cudagraphs: outer CUDA-graph capture owns the graphs.
+    SGLANG_SM70_HC_GEMM_AUTOTUNE = EnvBool(False)
     # Which SM70 block-FP8 MoE kernel to run: "auto", "turbomind", or "triton".
     # auto picks the TurboMind grouped s884 GEMM when the extension loads and
     # otherwise falls back to the Triton software-decode path. "triton" is the
