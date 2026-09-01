@@ -8,6 +8,8 @@ Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/3, 
 - Decode conc=1 at about 30k context: **median 60 tok/s**, `accept_len` 1.70.
 - Decode conc=1 at about 63k–69k context: **median 50 tok/s**, `accept_len` 1.56.
 
+Due to the amateur model architecture, unevenly distributed MoE experts and insufficient-trained MTP layers, the decoding speed could change around 30-60 depending on the actual payloads. The accept rates will often higher in coding tasks and lower in writing tasks.
+
 Specifications:
 
 - Longest passing chat context: **208k** tokens (207944 measured; KV pool 213760).
