@@ -927,6 +927,18 @@ class CudaGraphRunner:
         else:
             cuda_graph_bs = forward_batch.batch_size
 
+        # sm70 QSA+GDN: the conc=4 TARGET_VERIFY graph (16 q-rows) bangs
+        # live chat/long-prompt requests. Replay those batches eagerly
+        # (packed-varlen QSA; MoE still fits the 32-token workspace).
+        eager_min = envs.SGLANG_SM70_EAGER_TARGET_VERIFY_MIN_BS.get()
+        if (
+            eager_min
+            and self.capture_forward_mode.is_target_verify()
+            and not self.model_runner.is_draft_worker
+            and cuda_graph_bs >= eager_min
+        ):
+            return False
+
         if (
             envs.SGLANG_SM70_UNPAD_DECODE.get()
             and self.require_mlp_tp_gather

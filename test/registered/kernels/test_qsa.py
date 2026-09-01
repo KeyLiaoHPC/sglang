@@ -27,6 +27,7 @@ from sglang.srt.layers.attention.qsa.mqa import (
 )
 from sglang.srt.layers.attention.qsa.qsa_indexer import QSAIndexer
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    QSA_WMMA_MAX_Q_ROWS,
     QwenSparseAttnBackend,
     QwenSparseMultiStepDraftBackend,
 )
@@ -381,6 +382,68 @@ def test_qsa_cuda_graph_padding_reaches_hybrid_children():
     hybrid_linear.init_forward_metadata_out_graph(replay_fb)
     assert qsa.num_padding == 1
     assert linear.num_padding == 1
+
+
+def test_qsa_draft_extend_v2_cuda_graph_skips_linear_backend():
+    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+        HybridLinearAttnBackend,
+    )
+
+    class Recorder:
+        def __init__(self):
+            self.capture_modes = []
+            self.replay_modes = []
+            self.needs_cpu_seq_lens = True
+            self.token_to_kv_pool = None
+            self.req_to_token_pool = None
+
+        def init_forward_metadata_capture_cuda_graph(
+            self, bs, num_tokens, req_pool_indices, seq_lens, encoder_lens, forward_mode, spec_info
+        ):
+            self.capture_modes.append(forward_mode)
+
+        def init_forward_metadata_replay_cuda_graph(
+            self, bs, req_pool_indices, seq_lens, seq_lens_sum, encoder_lens, forward_mode, spec_info, seq_lens_cpu
+        ):
+            self.replay_modes.append(forward_mode)
+
+    qsa = Recorder()
+    linear = Recorder()
+    hybrid = HybridLinearAttnBackend(qsa, linear, full_attn_layers=[0])
+    hybrid.init_forward_metadata_capture_cuda_graph(
+        bs=2,
+        num_tokens=8,
+        req_pool_indices=object(),
+        seq_lens=object(),
+        encoder_lens=None,
+        forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+        spec_info=None,
+    )
+    hybrid.init_forward_metadata_replay_cuda_graph(
+        bs=2,
+        req_pool_indices=object(),
+        seq_lens=object(),
+        seq_lens_sum=0,
+        encoder_lens=None,
+        forward_mode=ForwardMode.DRAFT_EXTEND_V2,
+        spec_info=None,
+        seq_lens_cpu=None,
+    )
+    assert qsa.capture_modes == [ForwardMode.DRAFT_EXTEND_V2]
+    assert qsa.replay_modes == [ForwardMode.DRAFT_EXTEND_V2]
+    assert linear.capture_modes == []
+    assert linear.replay_modes == []
+
+    hybrid.init_forward_metadata_capture_cuda_graph(
+        bs=2,
+        num_tokens=2,
+        req_pool_indices=object(),
+        seq_lens=object(),
+        encoder_lens=None,
+        forward_mode=ForwardMode.DECODE,
+        spec_info=None,
+    )
+    assert linear.capture_modes == [ForwardMode.DECODE]
 
 
 def test_qsa_draft_extend_backend_decision_follows_profile():
@@ -766,11 +829,11 @@ def test_qsa_cuda_graph_pads_dynamic_draft_extend_rows():
         )
     )
     assert row_lengths.tolist() == [11, 20, 21, 1, 1, 1, 1, 1]
-    assert row_req_pool_indices.tolist() == [3, 7, 7, 3, 3, 3, 3, 3]
+    assert row_req_pool_indices.tolist() == [3, 7, 7, 0, 0, 0, 0, 0]
     assert row_prefix_lengths.tolist() == [10, 19, 19, 0, 0, 0, 0, 0]
 
 
-def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
+def test_qsa_cuda_graph_target_verify_padding_uses_reserved_slot_zero():
     row_lengths, row_req_pool_indices, row_prefix_lengths = (
         QwenSparseAttnBackend._graph_speculative_layout(
             bs=2,
@@ -783,8 +846,17 @@ def test_qsa_cuda_graph_target_verify_ignores_capture_bucket_requests():
         )
     )
     assert row_lengths.tolist() == [10, 11, 12, 13, 1, 1, 1, 1]
-    assert row_req_pool_indices.tolist() == [3] * 8
+    assert row_req_pool_indices.tolist() == [3, 3, 3, 3, 0, 0, 0, 0]
     assert row_prefix_lengths.tolist() == [9, 9, 9, 9, 0, 0, 0, 0]
+
+
+def test_qsa_wmma_max_q_rows_chunks_verify_conc4():
+    # conc=1 TARGET_VERIFY is one WMMA launch of 4. conc=2/4 extract+WMMA
+    # per 4-row chunk so each launch matches the working conc=1 shape.
+    assert QSA_WMMA_MAX_Q_ROWS == 4
+    assert 1 * 4 <= QSA_WMMA_MAX_Q_ROWS
+    assert 2 * 4 > QSA_WMMA_MAX_Q_ROWS
+    assert (4 * 4 + QSA_WMMA_MAX_Q_ROWS - 1) // QSA_WMMA_MAX_Q_ROWS == 4
 
 
 def test_qsa_target_verify_rejects_branching_speculation():
@@ -835,6 +907,20 @@ def test_qsa_mtp_cuda_graph_padding_stays_below_compression_boundary():
     forward_batch.num_padding = 1
     backend.init_forward_metadata_out_graph(forward_batch)
 
+    assert [r.capture_lengths.tolist() for r in recorders] == [[1, 1]] * 3
+    assert [r.replay_lengths.tolist() for r in recorders] == [
+        [4, 1],
+        [5, 1],
+        [6, 1],
+    ]
+
+    # Eagle draft CUDA-graph runner uses these names (single-arg capture,
+    # (forward_batch, captured_bs) replay). They must dispatch the same way.
+    for recorder in recorders:
+        recorder.capture_lengths = None
+        recorder.replay_lengths = None
+    backend.init_forward_metadata_capture_cuda_graph(forward_batch)
+    backend.init_forward_metadata_replay_cuda_graph(forward_batch, bs=2)
     assert [r.capture_lengths.tolist() for r in recorders] == [[1, 1]] * 3
     assert [r.replay_lengths.tolist() for r in recorders] == [
         [4, 1],

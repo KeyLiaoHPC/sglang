@@ -258,10 +258,33 @@ def _get_quantization_config(
                         _sm70_marlin_v100_available,
                     )
 
+                    sm70_fp8_ok = False
+                    if capability == 70 and min_cap == 80 and isinstance(
+                        quant_config, Fp8Config
+                    ):
+                        from sglang.srt.layers.quantization.sm70_fp8_moe import (
+                            can_use_sm70_fp8_moe,
+                        )
+                        from sglang.srt.layers.quantization.sm70_turbomind_fp8 import (
+                            can_use_sm70_turbomind_fp8,
+                        )
+
+                        sm70_fp8_ok = can_use_sm70_fp8_moe(
+                            quant_config.weight_block_size
+                        ) or can_use_sm70_turbomind_fp8(
+                            quant_config.weight_block_size
+                        )
                     if capability == 70 and min_cap == 80 and _sm70_marlin_v100_available():
                         logger.info(
                             "SM70 (V100): allowing quant=%s (min_capability=%d) "
                             "via the marlin_v100 kernel.",
+                            model_config.quantization,
+                            min_cap,
+                        )
+                    elif sm70_fp8_ok:
+                        logger.info(
+                            "SM70 (V100): allowing quant=%s (min_capability=%d) "
+                            "via the SM70 FP8 path.",
                             model_config.quantization,
                             min_cap,
                         )

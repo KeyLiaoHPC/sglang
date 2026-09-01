@@ -30,6 +30,28 @@ def fp8_e4m3fn_to_fp32(raw):
 
 
 @triton.jit
+def fp8_e4m3fn_to_fp16_scaled_256(raw):
+    """Decode E4M3FN bytes to FP16 holding ``true_value / 256``.
+
+    Placing the E4M3 sign at FP16 bit 15 and the remaining 7 bits at 7-13
+    produces an FP16 whose value is exactly the E4M3 value divided by 256,
+    for normals and subnormals. Fold the 256 into the per-block scale so
+    the GEMM inner loop stays integer bit-ops with no SFU ``exp2``.
+    """
+    bits = ((raw.to(tl.uint32) & 0x80) << 8) | ((raw.to(tl.uint32) & 0x7F) << 7)
+    return bits.to(tl.uint16).to(tl.float16, bitcast=True)
+
+
+def e4m3fn_uint8_to_fp16_div256(raw_u8: torch.Tensor) -> torch.Tensor:
+    """CPU/GPU helper matching ``fp8_e4m3fn_to_fp16_scaled_256``."""
+    u = raw_u8.to(torch.int32)
+    bits = ((u & 0x80) << 8) | ((u & 0x7F) << 7)
+    out = torch.empty(raw_u8.shape, dtype=torch.float16, device=raw_u8.device)
+    out.view(torch.int16).copy_(bits.to(torch.int16))
+    return out
+
+
+@triton.jit
 def _dequantize_paged_kv_e4m3_kernel(
     k_cache,
     v_cache,

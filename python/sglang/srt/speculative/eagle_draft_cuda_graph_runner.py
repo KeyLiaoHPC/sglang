@@ -20,6 +20,7 @@ from sglang.srt.model_executor.cuda_graph_runner import (
     set_is_extend_in_batch,
     set_torch_compile_config,
 )
+from sglang.srt.model_executor.unpad_graph_keys import unpad_graph_key
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
     ForwardBatch,
@@ -254,11 +255,19 @@ class EAGLEDraftCudaGraphRunner:
         with ctx:
             self.graphs[self.bs].replay()
 
+    def _unpad_graph_key_from_busy_dp(self, bs: int, busy_dp=None):
+        # CudaGraphRunner.capture indexes graphs through this helper.
+        return unpad_graph_key(bs, busy_dp)
+
     def capture(self):
         CudaGraphRunner.capture(self)
 
     def capture_one_batch_size(
-        self, num_seqs: int, forward: Callable, stream_idx: int = 0
+        self,
+        num_seqs: int,
+        forward: Callable,
+        stream_idx: int = 0,
+        unpad_busy_dp=None,
     ):
         buffers = self.buffers
         graph = self._create_graph()

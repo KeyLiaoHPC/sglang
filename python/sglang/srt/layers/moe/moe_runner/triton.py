@@ -58,6 +58,7 @@ class TritonMoeQuantInfo(MoeQuantInfo):
     use_fp8_w8a8: bool = False
     use_int8_w8a8: bool = False
     use_int8_w8a16: bool = False
+    use_fp8_w8a16: bool = False
     use_int4_w4a16: bool = False
     per_channel_quant: bool = False
     w13_scale: Optional[torch.Tensor] = None
@@ -127,6 +128,7 @@ class TritonRunnerCore(MoeRunnerCore):
             filter_expert=filter_expert,
             hooks=hooks,
             swiglu_limit=self.config.swiglu_limit,
+            use_fp8_w8a16=quant_info.use_fp8_w8a16,
         )
 
         return TritonRunnerOutput(hidden_states=out)
@@ -145,27 +147,70 @@ def fused_experts_none_to_triton(
     from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
-    output = fused_experts(
-        hidden_states=dispatch_output.hidden_states,
-        w1=quant_info.w13_weight,
-        w2=quant_info.w2_weight,
-        topk_output=dispatch_output.topk_output,
-        moe_runner_config=runner_config,
-        b1=quant_info.b13,
-        b2=quant_info.b2,
-        use_fp8_w8a8=quant_info.use_fp8_w8a8,
-        use_int8_w8a8=quant_info.use_int8_w8a8,
-        use_int8_w8a16=quant_info.use_int8_w8a16,
-        use_int4_w4a16=quant_info.use_int4_w4a16,
-        per_channel_quant=quant_info.per_channel_quant,
-        w1_scale=quant_info.w13_scale,
-        w2_scale=quant_info.w2_scale,
-        w1_zp=quant_info.w13_zp,
-        w2_zp=quant_info.w2_zp,
-        a1_scale=quant_info.a13_scale,
-        a2_scale=quant_info.a2_scale,
-        block_shape=quant_info.block_shape,
-    )
+    if quant_info.use_fp8_w8a16:
+        from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import (
+            fused_experts_impl,
+        )
+
+        topk_weights, topk_ids, _ = dispatch_output.topk_output
+        filter_expert = (
+            runner_config.num_experts is None
+            or runner_config.num_experts != runner_config.num_local_experts
+        )
+        output = fused_experts_impl(
+            dispatch_output.hidden_states,
+            quant_info.w13_weight,
+            quant_info.w2_weight,
+            topk_weights,
+            topk_ids,
+            quant_info.b13,
+            quant_info.b2,
+            runner_config.inplace,
+            runner_config.activation,
+            runner_config.is_gated,
+            runner_config.apply_router_weight_on_input,
+            False,
+            quant_info.use_int8_w8a8,
+            quant_info.use_int8_w8a16,
+            quant_info.use_int4_w4a16,
+            quant_info.per_channel_quant,
+            quant_info.w13_scale,
+            quant_info.w2_scale,
+            quant_info.w13_zp,
+            quant_info.w2_zp,
+            quant_info.a13_scale,
+            quant_info.a2_scale,
+            quant_info.block_shape,
+            no_combine=runner_config.no_combine,
+            routed_scaling_factor=runner_config.routed_scaling_factor,
+            gemm1_alpha=runner_config.gemm1_alpha,
+            gemm1_limit=runner_config.gemm1_clamp_limit,
+            filter_expert=filter_expert,
+            swiglu_limit=runner_config.swiglu_limit,
+            use_fp8_w8a16=True,
+        )
+    else:
+        output = fused_experts(
+            hidden_states=dispatch_output.hidden_states,
+            w1=quant_info.w13_weight,
+            w2=quant_info.w2_weight,
+            topk_output=dispatch_output.topk_output,
+            moe_runner_config=runner_config,
+            b1=quant_info.b13,
+            b2=quant_info.b2,
+            use_fp8_w8a8=quant_info.use_fp8_w8a8,
+            use_int8_w8a8=quant_info.use_int8_w8a8,
+            use_int8_w8a16=quant_info.use_int8_w8a16,
+            use_int4_w4a16=quant_info.use_int4_w4a16,
+            per_channel_quant=quant_info.per_channel_quant,
+            w1_scale=quant_info.w13_scale,
+            w2_scale=quant_info.w2_scale,
+            w1_zp=quant_info.w13_zp,
+            w2_zp=quant_info.w2_zp,
+            a1_scale=quant_info.a13_scale,
+            a2_scale=quant_info.a2_scale,
+            block_shape=quant_info.block_shape,
+        )
 
     return StandardCombineInput(
         hidden_states=output,

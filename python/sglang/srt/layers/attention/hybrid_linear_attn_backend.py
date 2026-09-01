@@ -857,13 +857,16 @@ class HybridLinearAttnBackend(AttentionBackend):
         assert layer_id is not None, "either layer or layer_id must be provided"
         return layer_id in self.full_attn_layers
 
+    def _backends_for_forward_mode(self, forward_mode):
+        # DRAFT_EXTEND_V2 only runs full-attn layers on the draft model
+        # (Qwen4-Exp MTP is one full_attention layer). Skip GDN/mamba
+        # metadata so CUDA-graph capture does not reject the mode.
+        if forward_mode is not None and forward_mode.is_draft_extend_v2():
+            return (self.full_attn_backend,)
+        return self.attn_backend_list
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_draft_extend_v2():
-            # DRAFT_EXTEND_V2 only runs full-attn layers in the draft model,
-            # so skip linear/mamba backend metadata which requires query_start_loc.
-            self.full_attn_backend.init_forward_metadata(forward_batch)
-            return
-        for attn_backend in self.attn_backend_list:
+        for attn_backend in self._backends_for_forward_mode(forward_batch.forward_mode):
             attn_backend.init_forward_metadata(forward_batch)
 
     def get_indexer_metadata(self, layer_id: int, forward_batch: ForwardBatch):
@@ -891,7 +894,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         forward_mode: ForwardMode,
         spec_info: Optional[SpecInput],
     ):
-        for attn_backend in self.attn_backend_list:
+        for attn_backend in self._backends_for_forward_mode(forward_mode):
             attn_backend.init_forward_metadata_capture_cuda_graph(
                 bs,
                 num_tokens,
@@ -912,7 +915,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         forward_mode: ForwardMode,
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
     ):
-        for attn_backend in self.attn_backend_list:
+        for attn_backend in self._backends_for_forward_mode(forward_mode):
             attn_backend.init_forward_metadata_capture_cpu_graph(
                 bs,
                 num_tokens,
@@ -935,7 +938,7 @@ class HybridLinearAttnBackend(AttentionBackend):
         seq_lens_cpu: Optional[torch.Tensor],
     ):
         replay_fb = getattr(self, "_replay_forward_batch", None)
-        for attn_backend in self.attn_backend_list:
+        for attn_backend in self._backends_for_forward_mode(forward_mode):
             attn_backend._replay_forward_batch = replay_fb
             attn_backend.init_forward_metadata_replay_cuda_graph(
                 bs,

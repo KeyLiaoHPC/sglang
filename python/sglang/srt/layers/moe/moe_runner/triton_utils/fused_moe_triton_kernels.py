@@ -10,6 +10,9 @@ import triton.language as tl
 
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.moe.utils import get_moe_padding_size
+from sglang.srt.layers.attention.triton_ops.fp8_sm70 import (
+    fp8_e4m3fn_to_fp16_scaled_256,
+)
 from sglang.srt.layers.quantization.fp8_kernel import (
     per_token_group_quant_fp8,
     scaled_fp8_quant,
@@ -373,6 +376,7 @@ def fused_moe_kernel(
     use_fp8_w8a8: tl.constexpr,
     use_int8_w8a8: tl.constexpr,
     use_int8_w8a16: tl.constexpr,
+    use_fp8_w8a16: tl.constexpr,
     per_channel_quant: tl.constexpr,
     even_Ks: tl.constexpr,
     c_sorted: tl.constexpr,
@@ -488,6 +492,15 @@ def fused_moe_kernel(
         )
         b_scale = tl.load(b_scale_ptrs)
 
+    if use_fp8_w8a16:
+        if BLOCK_SIZE_N > group_n:
+            offs_bsn = offs_bn // group_n
+        else:
+            offs_bsn = pid_n * BLOCK_SIZE_N // group_n
+        b_scale_ptrs = (
+            b_scale_ptr + off_experts * stride_bse + offs_bsn * stride_bsn
+        )
+
     if use_fp8_w8a8 or use_int8_w8a8:
         # block-wise
         if group_k > 0 and group_n > 0:
@@ -558,6 +571,14 @@ def fused_moe_kernel(
         # We accumulate along the K dimension.
         if use_int8_w8a16:
             accumulator = tl.dot(a, b.to(compute_type), acc=accumulator)
+        elif use_fp8_w8a16:
+            b_fp16 = fp8_e4m3fn_to_fp16_scaled_256(b)
+            offs_ks = k_start // group_k
+            b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk).to(tl.float32) * 256.0
+            if BLOCK_SIZE_N > group_n:
+                accumulator += tl.dot(a, b_fp16) * b_scale[None, :]
+            else:
+                accumulator += tl.dot(a, b_fp16) * b_scale
         elif use_fp8_w8a8 or use_int8_w8a8:
             if group_k > 0 and group_n > 0:
                 offs_ks = k_start // group_k
@@ -721,6 +742,7 @@ def invoke_fused_moe_kernel(
     use_int8_w8a16: bool,
     use_int4_w4a16: bool,
     per_channel_quant: bool,
+    use_fp8_w8a16: bool = False,
     block_shape: Optional[List[int]] = None,
     no_combine: bool = False,
     a_use_tma: bool = False,
@@ -741,7 +763,20 @@ def invoke_fused_moe_kernel(
         swap_ab = False
 
     padded_size = 0
-    if use_fp8_w8a8:
+    if use_fp8_w8a16:
+        assert B_scale is not None
+        assert block_shape is not None and len(block_shape) == 2
+        assert A_scale is None
+        if B.dtype == torch.float8_e4m3fn:
+            B = B.view(torch.uint8)
+        elif B.dtype != torch.uint8:
+            raise TypeError(
+                f"SM70 FP8 W8A16 MoE expects float8_e4m3fn or uint8 weights, got {B.dtype}"
+            )
+        block_n, block_k = block_shape[0], block_shape[1]
+        assert triton.cdiv(B.shape[-2], block_n) == B_scale.shape[-2]
+        assert triton.cdiv(B.shape[-1], block_k) == B_scale.shape[-1]
+    elif use_fp8_w8a8:
         assert B_scale is not None
         if block_shape is None:
             # activation tensor-wise fp8 quantization, dynamic or static
@@ -918,6 +953,7 @@ def invoke_fused_moe_kernel(
             use_fp8_w8a8=use_fp8_w8a8,
             use_int8_w8a8=use_int8_w8a8,
             use_int8_w8a16=use_int8_w8a16,
+            use_fp8_w8a16=use_fp8_w8a16,
             per_channel_quant=per_channel_quant,
             even_Ks=even_Ks,
             c_sorted=c_sorted,

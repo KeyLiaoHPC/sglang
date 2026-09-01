@@ -3,7 +3,7 @@
 import copy
 import logging
 from contextlib import ExitStack
-from typing import Optional
+from typing import Iterable, Optional, Tuple
 
 import torch
 from torch import nn
@@ -20,13 +20,44 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_model, get_parallel
-
-
-def _mtp_quant_config(quant_config):
-    return quant_config
 from sglang.srt.utils import add_prefix, is_npu
 
 logger = logging.getLogger(__name__)
+
+# Fusion weights the Qwen4-Exp MTP checkpoint always ships. The parent
+# Qwen3.5 loader remaps mtp.* onto these module names.
+_QWEN4_EXP_MTP_FUSION_WEIGHTS = (
+    "fc_embedding.weight",
+    "fc_hidden.weight",
+    "pre_fc_norm_embedding.weight",
+    "pre_fc_norm_hidden.weight",
+)
+
+
+def remap_qwen4_exp_mtp_checkpoint_name(name: str) -> Optional[str]:
+    """Map a Qwen4-Exp MTP checkpoint key onto the draft module's parameter name.
+
+    Returns None for tensors the drafter must ignore (non-MTP weights, RoPE).
+    """
+    if "rotary_emb.inv_freq" in name:
+        return None
+    if "mtp" not in name:
+        return None
+    if name.startswith("model.mtp."):
+        name = name[len("model.") :]
+    if name.startswith("mtp."):
+        name = "model." + name[len("mtp.") :]
+        name = name.replace("model.fc", "fc")
+        name = name.replace("model.pre_fc", "pre_fc")
+    if ".self_attn." in name:
+        name = name.replace(".self_attn", "")
+    return name
+
+
+def _mtp_quant_config(quant_config):
+    # Routed MTP experts stay block-FP8. Dense MTP linears are listed in
+    # modules_to_not_convert and become UnquantizedLinearMethod via prefix match.
+    return quant_config
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
@@ -263,6 +294,18 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
             logits_output, hc_hidden_states, forward_batch
         )
         return logits_output
+
+    def load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], is_mtp: bool = False
+    ):
+        loaded = super().load_weights(weights, is_mtp=is_mtp)
+        missing = [name for name in _QWEN4_EXP_MTP_FUSION_WEIGHTS if name not in loaded]
+        if missing:
+            raise RuntimeError(
+                "Qwen4-Exp MTP fusion weights were not loaded: "
+                + ", ".join(missing)
+            )
+        return loaded
 
 
 EntryClass = [Qwen4ExpForCausalLMMTP]

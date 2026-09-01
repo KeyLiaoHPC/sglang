@@ -76,6 +76,15 @@ def _is_exact_sm70() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 0)
 
 
+# flash_attn_decode_paged_wmma is production-clean at q_rows <= 4
+# (decode graphs and TARGET_VERIFY conc=1 = 4 draft rows). Larger
+# verify batches (conc=2 = 8 rows, conc=4 = 16 rows) chunk into
+# launches of this size. An 8-row launch is clean on short prompts
+# (~5 tok) but the last live requests bang from token 1 once the
+# prompt reaches chat-template length (~19 tok).
+QSA_WMMA_MAX_Q_ROWS = 4
+
+
 @lru_cache(maxsize=1)
 def _resolve_sm70_fa_v100_wmma():
     """Paged WMMA decode from flash_attn_v100, if the wheel is installed."""
@@ -105,9 +114,13 @@ def _resolve_sm70_sparse_decode():
 
 
 def _log_qsa_decode_path_once(name: str) -> None:
-    if getattr(_log_qsa_decode_path_once, "_logged", False):
+    logged = getattr(_log_qsa_decode_path_once, "_logged", None)
+    if logged is None:
+        logged = set()
+        _log_qsa_decode_path_once._logged = logged
+    if name in logged:
         return
-    _log_qsa_decode_path_once._logged = True
+    logged.add(name)
     logger.info("QSA_DECODE_PATH=%s", name)
 
 
@@ -289,6 +302,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
+        self._graph_wmma_out = None
+        self._graph_wmma_bt = {}
 
     @staticmethod
     def _is_speculative_paged_mode(forward_mode) -> bool:
@@ -487,15 +502,18 @@ class QwenSparseAttnBackend(AttentionBackend):
             row_prefix_lengths = torch.cat(
                 [row_prefix_lengths, torch.zeros(padding, dtype=torch.int32)]
             )
-            dummy_req = (
-                req_pool_indices[0]
-                if req_pool_indices.numel()
-                else torch.zeros((), dtype=torch.int32, device=req_pool_indices.device)
+            # Reserved req_pool slot 0 is the empty page (req_to_token[0,:]
+            # is zeros). Do not alias a live request — that poisons KV/ring
+            # when CUDA-graph padding fills the captured token shape.
+            dummy_req = torch.zeros(
+                (),
+                dtype=req_pool_indices.dtype,
+                device=req_pool_indices.device,
             )
             row_req_pool_indices = torch.cat(
                 [
                     row_req_pool_indices,
-                    dummy_req.to(row_req_pool_indices.dtype).expand(padding),
+                    dummy_req.expand(padding),
                 ]
             )
         return row_lengths, row_req_pool_indices, row_prefix_lengths
@@ -1645,52 +1663,169 @@ class QwenSparseAttnBackend(AttentionBackend):
                 raise RuntimeError("QSA CUDA graph metadata is incomplete")
         else:
             valid_counts = torch.empty(batch, dtype=torch.int32, device=device)
-        qwen_sparse_valid_counts_triton(
-            sequence_lens, topk_indices, valid_counts, batch, topk
+        q_c = q.contiguous()
+        scale = layer.scaling
+        chunk = QSA_WMMA_MAX_Q_ROWS
+        # Pack+WMMA in conc=1-sized chunks (4 q-rows = 1 request × 4 draft).
+        # A 16-row pack then rebase was clean for short completions but the
+        # last live request still banged on chat-length KV; each chunk now
+        # extracts into a 0-based table identical to conc=1.
+        if batch <= chunk:
+            qwen_sparse_valid_counts_triton(
+                sequence_lens, topk_indices, valid_counts, batch, topk
+            )
+            cu_strided, block_tables = self._get_trtllm_sparse_tables(
+                batch, pages_per_row, page, device
+            )
+            capacity_rows = (
+                self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch
+            )
+            packed_k, packed_v = self._get_fa2_scratch(
+                max(capacity_rows, batch) * stride,
+                k_buffer.shape[1],
+                k_buffer.shape[2],
+                k_buffer.dtype,
+                k_buffer.device,
+            )
+            req_pool = (
+                metadata.row_req_pool_indices
+                if metadata.row_req_pool_indices is not None
+                else forward_batch.req_pool_indices
+            )
+            qwen_sparse_kv_extraction_compact_triton(
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                req_pool,
+                topk_indices,
+                sequence_lens,
+                cu_strided,
+                packed_k,
+                packed_v,
+                batch,
+                topk,
+            )
+            num_kv_heads = k_buffer.shape[1]
+            head_dim = k_buffer.shape[2]
+            k_cache = packed_k[: batch * stride].view(-1, page, num_kv_heads, head_dim)
+            v_cache = packed_v[: batch * stride].view(-1, page, num_kv_heads, head_dim)
+            out = wmma_decode(
+                q_c,
+                k_cache.contiguous(),
+                v_cache.contiguous(),
+                block_tables,
+                valid_counts,
+                softmax_scale=scale,
+            )
+            if isinstance(out, (tuple, list)):
+                out = out[0]
+            return out.reshape(q.shape[0], -1)
+
+        req_pool = (
+            metadata.row_req_pool_indices
+            if metadata.row_req_pool_indices is not None
+            else forward_batch.req_pool_indices
         )
         cu_strided, block_tables = self._get_trtllm_sparse_tables(
-            batch, pages_per_row, page, device
+            chunk, pages_per_row, page, device
         )
-        capacity_rows = self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch
+        capacity_rows = max(
+            chunk,
+            self._cuda_graph_max_tokens if metadata.is_cuda_graph else batch,
+        )
         packed_k, packed_v = self._get_fa2_scratch(
-            max(capacity_rows, batch) * stride,
+            capacity_rows * stride,
             k_buffer.shape[1],
             k_buffer.shape[2],
             k_buffer.dtype,
             k_buffer.device,
         )
-        qwen_sparse_kv_extraction_compact_triton(
-            k_buffer,
-            v_buffer,
-            self.req_to_token_pool.req_to_token,
-            (
-                metadata.row_req_pool_indices
-                if metadata.row_req_pool_indices is not None
-                else forward_batch.req_pool_indices
-            ),
-            topk_indices,
-            sequence_lens,
-            cu_strided,
-            packed_k,
-            packed_v,
-            batch,
-            topk,
-        )
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2]
-        k_cache = packed_k[: batch * stride].view(-1, page, num_kv_heads, head_dim)
-        v_cache = packed_v[: batch * stride].view(-1, page, num_kv_heads, head_dim)
-        out = wmma_decode(
-            q.contiguous(),
-            k_cache.contiguous(),
-            v_cache.contiguous(),
-            block_tables,
-            valid_counts,
-            softmax_scale=layer.scaling,
-        )
-        if isinstance(out, (tuple, list)):
-            out = out[0]
-        return out.reshape(q.shape[0], -1)
+        out_buf = self._wmma_chunk_output(q_c, metadata.is_cuda_graph)
+        for lo in range(0, batch, chunk):
+            hi = min(batch, lo + chunk)
+            n = hi - lo
+            qwen_sparse_valid_counts_triton(
+                sequence_lens[lo:hi],
+                topk_indices[lo:hi],
+                valid_counts[lo:hi],
+                n,
+                topk,
+            )
+            qwen_sparse_kv_extraction_compact_triton(
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                req_pool[lo:hi],
+                topk_indices[lo:hi],
+                sequence_lens[lo:hi],
+                cu_strided if n == chunk else cu_strided[: n + 1],
+                packed_k,
+                packed_v,
+                n,
+                topk,
+            )
+            k_cache = packed_k[: n * stride].view(-1, page, num_kv_heads, head_dim)
+            v_cache = packed_v[: n * stride].view(-1, page, num_kv_heads, head_dim)
+            bt = block_tables if n == chunk else block_tables[:n]
+            piece = wmma_decode(
+                q_c[lo:hi],
+                k_cache.contiguous(),
+                v_cache.contiguous(),
+                bt,
+                valid_counts[lo:hi],
+                softmax_scale=scale,
+            )
+            if isinstance(piece, (tuple, list)):
+                piece = piece[0]
+            out_buf[lo:hi].copy_(piece)
+        return out_buf[:batch].reshape(q.shape[0], -1)
+
+    def _wmma_chunk_output(self, q: torch.Tensor, is_cuda_graph: bool) -> torch.Tensor:
+        if is_cuda_graph:
+            buf = getattr(self, "_graph_wmma_out", None)
+            if (
+                buf is None
+                or buf.shape != q.shape
+                or buf.dtype != q.dtype
+                or buf.device != q.device
+            ):
+                self._graph_wmma_out = torch.empty_like(q)
+                buf = self._graph_wmma_out
+            return buf
+        return torch.empty_like(q)
+
+    def _wmma_chunk_block_table(
+        self,
+        block_tables: torch.Tensor,
+        lo: int,
+        hi: int,
+        pages_per_row: int,
+        is_cuda_graph: bool,
+    ) -> torch.Tensor:
+        """Rebase page ids for one WMMA chunk onto a 0-based table.
+
+        CUDA-graph replay cannot allocate, so the graph path writes into a
+        persistent buffer keyed by (lo, n, width).
+        """
+        n = hi - lo
+        width = int(block_tables.shape[1])
+        shift = lo * pages_per_row
+        if is_cuda_graph:
+            cache = self._graph_wmma_bt
+            key = (lo, n, width, str(block_tables.device))
+            buf = cache.get(key)
+            if buf is None:
+                buf = torch.empty(
+                    (n, width),
+                    dtype=block_tables.dtype,
+                    device=block_tables.device,
+                )
+                cache[key] = buf
+            torch.sub(block_tables[lo:hi], shift, out=buf)
+            return buf
+        return block_tables[lo:hi] - shift
 
     def _forward_sm70_sparse(
         self,
@@ -1895,9 +2030,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata = self._resolve_metadata(forward_batch)
         topk_indices = topk_indices.to(torch.int32).contiguous()
         sm70_fa = _resolve_sm70_fa_v100_wmma()
-        # WMMA paged decode is validated for a single live row. Concurrent
-        # eager decode (local bs>1) stays on packed-varlen Triton. CUDA-graph
-        # replay must keep the captured WMMA path.
+        # WMMA paged decode is validated for q_rows <= QSA_WMMA_MAX_Q_ROWS.
+        # Concurrent eager decode (local bs>1) stays on packed-varlen Triton.
+        # CUDA-graph replay keeps WMMA; launches above that cap are chunked
+        # inside _forward_sm70_fa_v100_sparse (conc=4 verify = 16 rows → 4
+        # launches of 4).
         if sm70_fa is not None and (metadata.is_cuda_graph or q.shape[0] <= 1):
             try:
                 out = self._forward_sm70_fa_v100_sparse(
@@ -1910,7 +2047,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices,
                     sm70_fa,
                 )
-                _log_qsa_decode_path_once("sm70_flash_attn_v100_wmma")
+                _log_qsa_decode_path_once(
+                    f"sm70_flash_attn_v100_wmma q_rows={q.shape[0]} "
+                    f"graph={int(bool(metadata.is_cuda_graph))}"
+                )
                 return out
             except Exception as exc:
                 global _SM70_FA_V100_FAILED
@@ -1922,7 +2062,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                 )
         sm70_decode = _resolve_sm70_sparse_decode()
         if sm70_decode is not None:
-            _log_qsa_decode_path_once("sm70_packed_varlen_triton")
+            _log_qsa_decode_path_once(
+                f"sm70_packed_varlen_triton q_rows={q.shape[0]} "
+                f"graph={int(bool(metadata.is_cuda_graph))}"
+            )
             return self._forward_sm70_sparse(
                 q,
                 k_buffer,
@@ -2116,6 +2259,22 @@ class QwenSparseMultiStepDraftBackend:
         for backend in self.attn_backends:
             backend.init_cuda_graph_state(max_bs, max_num_tokens)
 
+    def init_forward_metadata_capture_cuda_graph(self, forward_batch):
+        """Eagle draft CUDA-graph capture calls this name, not out_graph."""
+        self.init_forward_metadata_out_graph(forward_batch, in_capture=True)
+
+    def init_forward_metadata_replay_cuda_graph(self, forward_batch, bs: int = None):
+        """Eagle draft CUDA-graph replay. ``bs`` is the captured graph width.
+
+        The runner already sets ``forward_batch.num_padding = captured_bs -
+        raw_bs`` and pads ``batch_size`` to ``bs`` before this call.
+        """
+        if getattr(forward_batch, "num_padding", None) is None and bs is not None:
+            raw_bs = int(getattr(forward_batch, "batch_size", bs) or bs)
+            if bs > raw_bs:
+                forward_batch.num_padding = bs - raw_bs
+        self.init_forward_metadata_out_graph(forward_batch, in_capture=False)
+
     def init_forward_metadata_out_graph(self, forward_batch, in_capture: bool = False):
         if in_capture:
             for step, backend in enumerate(self.attn_backends):
@@ -2163,4 +2322,5 @@ __all__ = [
     "QwenSparseAttnMetadata",
     "QwenSparseAttnBackend",
     "QwenSparseMultiStepDraftBackend",
+    "QSA_WMMA_MAX_Q_ROWS",
 ]

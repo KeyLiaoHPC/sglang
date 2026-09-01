@@ -51,6 +51,36 @@ exec sglang serve \
 
 ```
 
+**Notes on 2026-09-01 by KeyLiaoHPC**
+
+Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4). Cap concurrency at 4; do not add graph sizes above 4. Prefill is serialized (`--prefill-max-requests 1`); decode/verify still run up to 4 in flight.
+
+Measured on this recipe:
+
+- Concurrency 1 / 2 / 4, short prompt (about 256 input / 128 output tokens): decode **64 / 84 / 132 tok/s**.
+- Concurrency 1 at about 40k context: decode about **50 tok/s** (peaks near 66).
+- Prefill from first-token time: about **3.2k / 3.1k / 2.4k tok/s** at 8k / 32k / 197k.
+- Longest passing chat context: **208k** tokens (207944 measured; KV pool 213760).
+- Tool-call parser on; 20-argument calls and 8k/32k tool turns passed. `--enable-multimodal` is in the command; no separate image-accuracy suite was run.
+
+Startup is the flat script [scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh](scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh). Change the paths for your machine. Stop with `fuser -k 8000/tcp` only (never `pkill -f`).
+
+```bash
+export CUDA_HOME=/path/to/cuda
+export HPCX_ENV_SCRIPT=/path/to/hpcx/init/script
+export SGLANG_VENV=/path/to/sglang-venv
+export MODEL_PATH=/path/to/Qwen3.8-Flash-Next-FP8
+export CHAT_TEMPLATE=/path/to/chat_template_qwen_v22.4.jinja
+export CUDA_VISIBLE_DEVICES="0,1,2,3,4,5,6,7"
+
+export NCCL_P2P_LEVEL=NVL
+export SGLANG_SM70_FP8_MOE=1
+export SGLANG_ENABLE_SPEC_V2=1
+export SGLANG_QSA_SM70_FA_V100=1
+
+bash scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc3.sh
+```
+
 ## ===========================================
 Original README.md
 
@@ -384,8 +414,8 @@ Same `--speculative-algorithm DFLASH` flag as Qwen3.6. The
 plus grouped-conv and selector fields, so the worker switches itself. Keep
 Qwen3.6 DFlash1 on GPUs 0-3 if it is already serving.
 
-The deploy helper is `scripts/sglang-serve-Qwen3.8-27B-DFlash2.sh` (GPUs 8-11,
-port 31246). A condensed command:
+The deploy helper is `scripts/sglang-serve-Qwen3.8-27B-DFlash2.sh` (a second
+GPU island). A condensed command:
 
 ```bash
 FLASHINFER_DISABLE_VERSION_CHECK=1 \
@@ -398,12 +428,12 @@ SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1 \
 CUDA_VISIBLE_DEVICES=8,9,10,11 \
 sglang serve \
   --trust-remote-code \
-  --model-path /mnt/nvme/13-AIModel/Qwen3.8-27B \
+  --model-path /path/to/Qwen3.8-27B \
   --dtype float16 \
   --attention-backend flash_attn_v100 \
   --tensor-parallel-size 4 \
   --host 0.0.0.0 \
-  --port 31246 \
+  --port 8000 \
   --mem-fraction-static 0.70 \
   --context-length 8192 \
   --max-running-requests 1 \
@@ -413,7 +443,7 @@ sglang serve \
   --cuda-graph-max-bs 1 \
   --cuda-graph-bs 1 \
   --speculative-algorithm DFLASH \
-  --speculative-draft-model-path /mnt/nvme/13-AIModel/Qwen3.8-27B-DFlash2_z-lab \
+  --speculative-draft-model-path /path/to/Qwen3.8-27B-DFlash2 \
   --speculative-dflash-block-size 8 \
   --speculative-draft-model-quantization unquant \
   --reasoning-parser qwen3

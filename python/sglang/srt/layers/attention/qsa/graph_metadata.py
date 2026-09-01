@@ -44,6 +44,7 @@ def _qsa_graph_layout_kernel(
     num_padding,
     extend_len,  # uniform extend length (target verify); 0 -> extend_lens_ptr
     MODE: tl.constexpr,  # 0 = decode, 1 = target verify, 2 = draft extend
+    EXTEND_LEN: tl.constexpr,  # MODE==1 stride; 1 when unused
 ):
     pid = tl.program_id(0)
 
@@ -69,7 +70,7 @@ def _qsa_graph_layout_kernel(
         # layout (length 1, prefix 0, aliased to request slot 0, matching
         # the legacy padding contract).
         if MODE == 1:
-            row_start = real_reqs * extend_len
+            row_start = real_reqs * EXTEND_LEN
         else:
             row_start = 0
             for j in range(real_reqs):
@@ -83,23 +84,34 @@ def _qsa_graph_layout_kernel(
         return
 
     if MODE == 1:
-        eff = tl.where(pid < real_reqs, extend_len, 0)
-        offset = tl.minimum(pid, real_reqs) * extend_len
-    else:
-        eff = 0
-        offset = 0
-        for j in range(bs):
-            e_j = tl.where(j < real_reqs, tl.load(extend_lens_ptr + j), 0)
-            offset += tl.where(j < pid, e_j, 0)
-            eff = tl.where(j == pid, e_j, eff)
+        # static_range so every request (including the last of a bs=4
+        # verify) writes its four rows. A data-dependent range(eff) can
+        # compile against the capture dummy (eff=0) and leave the last
+        # live request on leftover slot-0 metadata → bang.
+        is_real = pid < real_reqs
+        offset = pid * EXTEND_LEN
+        base = tl.load(seq_lens_ptr + pid).to(tl.int32)
+        req = tl.load(req_pool_ptr + pid).to(tl.int64)
+        prefix = tl.where(is_real, base, 0)
+        req_s = tl.where(is_real, req, 0)
+        for j in tl.static_range(EXTEND_LEN):
+            row = offset + j
+            seq_len = tl.where(is_real, prefix + 1 + j, 1)
+            tl.store(row_seq_lens_ptr + row, seq_len)
+            tl.store(row_prefix_lens_ptr + row, prefix)
+            tl.store(row_req_pool_ptr + row, req_s.to(tl.int32))
+        return
+
+    eff = 0
+    offset = 0
+    for j in range(bs):
+        e_j = tl.where(j < real_reqs, tl.load(extend_lens_ptr + j), 0)
+        offset += tl.where(j < pid, e_j, 0)
+        eff = tl.where(j == pid, e_j, eff)
     base = tl.load(seq_lens_ptr + pid).to(tl.int32)
     req = tl.load(req_pool_ptr + pid).to(tl.int64)
-    if MODE == 1:
-        prefix = base
-        limit = base + eff
-    else:
-        prefix = tl.maximum(base - eff, 0)
-        limit = base
+    prefix = tl.maximum(base - eff, 0)
+    limit = base
     for j in range(eff):
         row = offset + j
         seq_len = tl.minimum(prefix + 1 + j, limit)
@@ -204,6 +216,9 @@ def launch_graph_metadata(
     row_req_pool = metadata.row_req_pool_indices
     row_prefix_lens = indexer.graph_prefix_lengths
 
+    verify_extend = int(extend_len) if mode == 1 else 1
+    if verify_extend < 1:
+        verify_extend = 1
     _qsa_graph_layout_kernel[(bs + 1,)](
         seq_lens,
         req_pool_indices,
@@ -220,6 +235,7 @@ def launch_graph_metadata(
         num_padding,
         extend_len,
         MODE=mode,
+        EXTEND_LEN=verify_extend,
         num_warps=1,
     )
     _qsa_graph_row_metadata_kernel[(num_rows,)](

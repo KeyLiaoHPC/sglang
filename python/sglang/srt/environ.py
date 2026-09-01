@@ -556,6 +556,21 @@ class Envs:
     # Isolation: extra exact-signature unpad graphs, e.g. "4_dp0,8_dp0".
     # Empty keeps CUDA_GRAPH_BS plus polarity 1_dp0 / 1_dp1 only.
     SGLANG_SM70_UNPAD_GRAPH_KEYS = EnvStr("")
+    # Isolation: replay TARGET_VERIFY eagerly at this batch size and above.
+    # 0 keeps captured graphs (eager 16-token verify IMA'd on sm70).
+    SGLANG_SM70_EAGER_TARGET_VERIFY_MIN_BS = EnvInt(0)
+    # Isolation: Triton W8A16 block-FP8 MoE on exact sm70. Off elsewhere via
+    # the capability gate in can_use_sm70_fp8_moe. Default on for the FP8 port.
+    SGLANG_SM70_FP8_MOE = EnvBool(True)
+    # Overlap the PLE host gather with the previous decoder layer on sm70.
+    # Upstream keeps the prefetch stream for sm80+ because an idle DP rank
+    # never consumes it; a single-DP sm70 serve has no idle ranks.
+    SGLANG_SM70_PLE_PREFETCH = EnvBool(False)
+    # Which SM70 block-FP8 MoE kernel to run: "auto", "turbomind", or "triton".
+    # auto picks the TurboMind grouped s884 GEMM when the extension loads and
+    # otherwise falls back to the Triton software-decode path. "triton" is the
+    # one-switch rollback.
+    SGLANG_SM70_FP8_MOE_BACKEND = EnvStr("auto")
     SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE = EnvInt(4096)
     SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE = EnvInt(2048)
     SGLANG_TRITON_PREFILL_TRUNCATION_ALIGN_SIZE = EnvInt(4096)

@@ -19,6 +19,7 @@ from sglang.srt.distributed import (
     divide,
     get_tensor_model_parallel_rank,
     get_tp_group,
+    get_world_group,
     tensor_model_parallel_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
@@ -51,6 +52,7 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe import get_moe_a2a_backend, should_use_dp_reduce_scatterv
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.attention.triton_ops.fp8_sm70 import fp8_e4m3fn_to_fp32
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
@@ -106,9 +108,7 @@ def _get_processed_token_count(
 
 # Isolation debug: Q38FLASH_MOE_SKEW_LOG=1 prints the first few MoE gathers.
 # Q38FLASH_MOE_GATHER_DROP_IDLE=1 packs idle MAX_LEN dummy rows out of the
-# gathered MoE input. Default off: CUDA-graph capture uses MAX_LEN on every
-# local bs=8 replay (conc=1 and conc=2), so a data-dependent pack changes the
-# captured shape and is a collapse / illegal-address risk.
+# gathered MoE input. Default off. The pack is a no-op on SUM_LEN gathers.
 _Q38FLASH_MOE_SKEW_LEFT = 64
 
 
@@ -140,18 +140,27 @@ def _qwen4_log_moe_skew(tag: str, payload: dict) -> None:
 def _qwen4_pack_idle_gather(
     hidden_states: torch.Tensor, forward_batch: ForwardBatch
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
-    """Drop MAX_LEN dummy rows from idle DP ranks. Restore with the index map."""
+    """Drop MAX_LEN dummy rows from idle DP ranks. Restore with the index map.
+
+    SUM_LEN gathers already omit idle rows. Packing those would treat
+    ``gathered_rows % dp_size == 0`` as equal blocks and drop real tokens
+    (``[8, 0]`` gathered 8 becomes ``max_len=4``).
+    """
+    pad_mode = getattr(forward_batch, "dp_padding_mode", None)
+    if pad_mode is None or not pad_mode.is_max_len():
+        return hidden_states, None
     counts = _qwen4_real_dp_token_counts(forward_batch)
     dp_size = get_attention_dp_size()
     if (
         counts is None
         or dp_size <= 1
-        or hidden_states.shape[0] % dp_size != 0
         or all(c > 0 for c in counts)
         or all(c <= 0 for c in counts)
     ):
         return hidden_states, None
-    max_len = hidden_states.shape[0] // dp_size
+    max_len = max(counts)
+    if max_len <= 0 or hidden_states.shape[0] != max_len * dp_size:
+        return hidden_states, None
     keep = []
     for dp_i, n in enumerate(counts):
         if n > 0:
@@ -758,7 +767,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             ngram_ids, forward_batch, physical_tokens
         )
         embeddings = self.ngram_embedding(lookup_ids)
-        embeddings = embeddings * self.ngram_embedding.weight_scale
+        # V100 has no BF16 tensor-core mul; keep the scale in FP32.
+        embeddings = embeddings.float() * self.ngram_embedding.weight_scale.float()
+        embeddings = embeddings.to(dtype=torch.bfloat16)
         return self._finish_embedding_lookup(
             embeddings, semantic_tokens, forward_batch, physical_tokens
         )
@@ -921,6 +932,38 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             contexts,
             decode_sized=batch.mode.is_decode() or batch.mode.is_target_verify(),
         )
+
+
+@triton.jit
+def _gather_ple_embedding_from_pinned_kernel_sm70(
+    weight_ptr,
+    ids_ptr,
+    output_ptr,
+    embedding_dim,
+    tp_vocab_start,
+    tp_vocab_end,
+    BLOCK_D: tl.constexpr,
+):
+    """SM70 FP8 PLE gather. Do not mention tl.float8e4nv in this kernel."""
+    row_id = tl.program_id(0)
+    global_idx = tl.load(ids_ptr + row_id)
+    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    offsets = tl.arange(0, BLOCK_D)
+    mask = offsets < embedding_dim
+    weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    values = fp8_e4m3fn_to_fp32(
+        tl.load(
+            weight_ptr + local_idx * embedding_dim + offsets,
+            mask=mask,
+            other=0,
+        )
+    ).to(tl.float16)
+    tl.store(
+        output_ptr + row_id * embedding_dim + offsets,
+        tl.where(in_range, values, 0.0),
+        mask=mask,
+    )
 
 
 @triton.jit
@@ -1102,6 +1145,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.register_buffer("weight_scale", embedding.weight_scale, persistent=True)
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
+        self._sm70_fp8_gather = (
+            self.weight.dtype == torch.float8_e4m3fn
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_capability() == (7, 0)
+        )
+        # V100 cannot retire Triton tl.bfloat16 stores; keep gather in FP16.
+        self._gather_out_dtype = (
+            torch.float16 if self._sm70_fp8_gather else torch.bfloat16
+        )
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1112,8 +1164,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 get_tp_group(), disabled=not is_allocation_symmetric()
             )
         with allocation_context, torch.inference_mode(False):
-            # The gather kernel emits bf16 rows regardless of the table dtype.
-            return torch.empty(shape, dtype=torch.bfloat16, device=device)
+            return torch.empty(shape, dtype=self._gather_out_dtype, device=device)
 
     def gather(
         self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None
@@ -1127,24 +1178,38 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                     f"invalid PLE prefetch output shape: {tuple(out.shape)} != "
                     f"{expected_shape}"
                 )
-            if out.dtype != torch.bfloat16 or out.device != input_ids.device:
+            if out.dtype != self._gather_out_dtype or out.device != input_ids.device:
                 raise ValueError(
-                    "PLE prefetch output must be bfloat16 on the id device"
+                    f"PLE prefetch output must be {self._gather_out_dtype} "
+                    "on the id device"
                 )
             output = out
 
         flat_ids = input_ids.reshape(-1).long()
         if flat_ids.numel():
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                self.weight.data_ptr(),
-                flat_ids,
-                output,
+            is_fp8 = self.weight.dtype == torch.float8_e4m3fn
+            is_fp8_sm70 = self._sm70_fp8_gather
+            common = dict(
                 embedding_dim=self.embedding_dim,
                 tp_vocab_start=self.shard_indices.org_vocab_start_index,
                 tp_vocab_end=self.shard_indices.org_vocab_end_index,
-                is_fp8=self.weight.dtype == torch.float8_e4m3fn,
                 BLOCK_D=self._block_d,
             )
+            if is_fp8_sm70:
+                _gather_ple_embedding_from_pinned_kernel_sm70[(flat_ids.numel(),)](
+                    self.weight.data_ptr(),
+                    flat_ids,
+                    output,
+                    **common,
+                )
+            else:
+                _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
+                    self.weight.data_ptr(),
+                    flat_ids,
+                    output,
+                    is_fp8=is_fp8,
+                    **common,
+                )
         return output
 
     def reduce(self, output: torch.Tensor) -> torch.Tensor:
@@ -1230,11 +1295,17 @@ class Qwen4ExpPLELayer(nn.Module):
             bias=False,
         )
         nn.init.zeros_(self.conv1d.weight)
-        # sm70 + DP idle ranks leave prefetch unconsumed; gather synchronously.
+        # DP idle ranks leave prefetch unconsumed, so sm70 gathers synchronously
+        # unless this serve has a single DP group and opts in.
         cap0 = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
+        prefetch_ok = cap0 >= 8 or (
+            cap0 == 7
+            and envs.SGLANG_SM70_PLE_PREFETCH.get()
+            and not is_dp_attention_enabled()
+        )
         self._prefetch_stream = (
             torch.cuda.Stream()
-            if config.ple_offload_embedding and cap0 >= 8
+            if config.ple_offload_embedding and prefetch_ok
             else None
         )
         self._graph_prefetch_buffers = {}
@@ -1447,7 +1518,11 @@ class Qwen4ExpPLELayer(nn.Module):
         embeddings, semantic_tokens, physical_tokens = self._prefetch_state
         torch.cuda.current_stream().wait_stream(self._prefetch_stream)
         embeddings = self.ple_embedding.ngram_embedding.reduce(embeddings)
-        embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
+        embeddings = (
+            embeddings.float()
+            * self.ple_embedding.ngram_embedding.weight_scale.float()
+        )
+        embeddings = embeddings.to(dtype=torch.bfloat16)
         embeddings = self.ple_embedding._finish_embedding_lookup(
             embeddings,
             semantic_tokens,
@@ -1896,6 +1971,16 @@ class Qwen4ExpAttentionDecoderLayer(
         forward_batch: ForwardBatch,
         **kwargs: Any,
     ):
+        spec_alg = getattr(forward_batch, "spec_algorithm", None)
+        speculative = spec_alg is not None and not spec_alg.is_none()
+        # Idle DP skips self_attention and would enter dp_scatter while the
+        # live DP still JIT-compiles HC mix / QSA / mrope. Attn-TP barrier
+        # only syncs ranks inside one DP; world barrier waits across idle/live.
+        # Skip during CUDA-graph capture (illegal sync).
+        if speculative and not get_is_capture_mode():
+            torch.cuda.synchronize()
+            get_world_group().barrier()
+
         hidden_states, residual = self._prepare_qwen4_exp_attn(
             hidden_states,
             residual,
@@ -1909,6 +1994,9 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
+        if speculative and not get_is_capture_mode():
+            torch.cuda.synchronize()
+            get_world_group().barrier()
 
         hidden_states, residual = self._prepare_qwen4_exp_mlp(
             hidden_states, residual, forward_batch

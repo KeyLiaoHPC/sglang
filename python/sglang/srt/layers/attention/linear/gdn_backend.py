@@ -280,6 +280,107 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.verify_intermediate_state_indices = torch.arange(
             self.req_to_token_pool.size, dtype=torch.int32, device=model_runner.device
         )
+        # sm70: a single N=4 T=16 varlen TARGET_VERIFY launch bangs the last
+        # live request (chat conc=4 / long prompt). Replay each request as
+        # N=1 T=draft, matching the working conc=1 graph shape. CUDA-graph
+        # capture unrolls the Python loop.
+        self._sm70_per_request_verify = is_cuda() and torch.cuda.get_device_capability(
+            0
+        ) == (7, 0)
+        self._verify_unit_draft = int(
+            getattr(model_runner.server_args, "speculative_num_draft_tokens", None) or 4
+        )
+        self._verify_unit_qsl = torch.arange(
+            0,
+            self._verify_unit_draft + 1,
+            step=self._verify_unit_draft,
+            dtype=torch.int32,
+            device=model_runner.device,
+        )
+        self._logged_per_request_verify = False
+        self._graph_verify_conv = None
+        self._graph_verify_attn = None
+
+    def _gdn_verify_conv_buf(self, mixed_qkv_reshaped: torch.Tensor) -> torch.Tensor:
+        buf = self._graph_verify_conv
+        if (
+            buf is None
+            or buf.shape != mixed_qkv_reshaped.shape
+            or buf.dtype != mixed_qkv_reshaped.dtype
+            or buf.device != mixed_qkv_reshaped.device
+        ):
+            self._graph_verify_conv = torch.empty_like(mixed_qkv_reshaped)
+            buf = self._graph_verify_conv
+        return buf
+
+    def _target_verify_per_request(
+        self,
+        *,
+        layer,
+        query,
+        key,
+        value,
+        a,
+        b,
+        ssm_states,
+        cache_indices,
+        intermediate_state_cache,
+        intermediate_state_indices,
+        retrieve_parent_token,
+        batch_size: int,
+        draft_token_num: int,
+    ) -> torch.Tensor:
+        """Run TARGET_VERIFY as N=1 launches (one request × draft tokens)."""
+        qsl = self._verify_unit_qsl
+        if (
+            qsl is None
+            or self._verify_unit_draft != draft_token_num
+            or qsl.device != query.device
+        ):
+            self._verify_unit_draft = draft_token_num
+            self._verify_unit_qsl = torch.arange(
+                0,
+                draft_token_num + 1,
+                step=draft_token_num,
+                dtype=torch.int32,
+                device=query.device,
+            )
+            qsl = self._verify_unit_qsl
+        out = self._graph_verify_attn
+        for i in range(batch_size):
+            sl = slice(i * draft_token_num, (i + 1) * draft_token_num)
+            parent = (
+                None
+                if retrieve_parent_token is None
+                else retrieve_parent_token[i : i + 1]
+            )
+            piece = self.kernel_dispatcher.target_verify(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                q=query[:, sl],
+                k=key[:, sl],
+                v=value[:, sl],
+                a=a[sl],
+                b=b[sl],
+                ssm_states=ssm_states,
+                cache_indices=cache_indices[i : i + 1],
+                query_start_loc=qsl,
+                intermediate_states_buffer=intermediate_state_cache,
+                intermediate_state_indices=intermediate_state_indices[i : i + 1],
+                cache_steps=draft_token_num,
+                retrieve_parent_token=parent,
+            )
+            if out is None or out.shape[1] != query.shape[1]:
+                # piece is [1, T, HV, V] after the fused kernel squeeze.
+                self._graph_verify_attn = piece.new_empty(
+                    piece.shape[0],
+                    query.shape[1],
+                    piece.shape[2],
+                    piece.shape[3],
+                )
+                out = self._graph_verify_attn
+            out[:, sl].copy_(piece)
+        return out
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         super().init_forward_metadata(forward_batch)
@@ -408,19 +509,53 @@ class GDNAttnBackend(MambaAttnBackendBase):
             mixed_qkv_reshaped = mixed_qkv.view(
                 batch_size, draft_token_num, -1
             ).transpose(1, 2)
-            mixed_qkv_processed = causal_conv1d_update(
-                mixed_qkv_reshaped,
-                conv_states,
-                layer.conv_weights,
-                layer.bias,
-                layer.activation,
-                conv_state_indices=cache_indices[:batch_size],
-                intermediate_conv_window=intermediate_conv_window_cache,
-                intermediate_state_indices=intermediate_state_indices[:batch_size],
-                retrieve_next_token=retrieve_next_token,
-                retrieve_next_sibling=retrieve_next_sibling,
-                retrieve_parent_token=retrieve_parent_token,
-            )
+            per_req = self._sm70_per_request_verify and batch_size > 1
+            if per_req:
+                conv_buf = self._gdn_verify_conv_buf(mixed_qkv_reshaped)
+                for i in range(batch_size):
+                    piece = causal_conv1d_update(
+                        mixed_qkv_reshaped[i : i + 1],
+                        conv_states,
+                        layer.conv_weights,
+                        layer.bias,
+                        layer.activation,
+                        conv_state_indices=cache_indices[i : i + 1],
+                        intermediate_conv_window=intermediate_conv_window_cache,
+                        intermediate_state_indices=intermediate_state_indices[
+                            i : i + 1
+                        ],
+                        retrieve_next_token=(
+                            None
+                            if retrieve_next_token is None
+                            else retrieve_next_token[i : i + 1]
+                        ),
+                        retrieve_next_sibling=(
+                            None
+                            if retrieve_next_sibling is None
+                            else retrieve_next_sibling[i : i + 1]
+                        ),
+                        retrieve_parent_token=(
+                            None
+                            if retrieve_parent_token is None
+                            else retrieve_parent_token[i : i + 1]
+                        ),
+                    )
+                    conv_buf[i : i + 1].copy_(piece)
+                mixed_qkv_processed = conv_buf
+            else:
+                mixed_qkv_processed = causal_conv1d_update(
+                    mixed_qkv_reshaped,
+                    conv_states,
+                    layer.conv_weights,
+                    layer.bias,
+                    layer.activation,
+                    conv_state_indices=cache_indices[:batch_size],
+                    intermediate_conv_window=intermediate_conv_window_cache,
+                    intermediate_state_indices=intermediate_state_indices[:batch_size],
+                    retrieve_next_token=retrieve_next_token,
+                    retrieve_next_sibling=retrieve_next_sibling,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
             mixed_qkv = mixed_qkv_processed.transpose(1, 2).view(seq_len, -1)
         else:
             mixed_qkv = mixed_qkv.transpose(0, 1)
@@ -456,22 +591,46 @@ class GDNAttnBackend(MambaAttnBackendBase):
         value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
 
         if is_target_verify:
-            core_attn_out = self.kernel_dispatcher.target_verify(
-                A_log=layer.A_log,
-                dt_bias=layer.dt_bias,
-                q=query,
-                k=key,
-                v=value,
-                a=a,
-                b=b,
-                ssm_states=ssm_states,
-                cache_indices=cache_indices,
-                query_start_loc=query_start_loc,
-                intermediate_states_buffer=intermediate_state_cache,
-                intermediate_state_indices=intermediate_state_indices,
-                cache_steps=forward_batch.spec_info.draft_token_num,
-                retrieve_parent_token=retrieve_parent_token,
-            )
+            per_req = self._sm70_per_request_verify and batch_size > 1
+            if per_req:
+                if not self._logged_per_request_verify:
+                    rank0_log(
+                        f"GDN sm70 per-request TARGET_VERIFY "
+                        f"bs={batch_size} draft={draft_token_num}"
+                    )
+                    self._logged_per_request_verify = True
+                core_attn_out = self._target_verify_per_request(
+                    layer=layer,
+                    query=query,
+                    key=key,
+                    value=value,
+                    a=a,
+                    b=b,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    intermediate_state_cache=intermediate_state_cache,
+                    intermediate_state_indices=intermediate_state_indices,
+                    retrieve_parent_token=retrieve_parent_token,
+                    batch_size=batch_size,
+                    draft_token_num=draft_token_num,
+                )
+            else:
+                core_attn_out = self.kernel_dispatcher.target_verify(
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    q=query,
+                    k=key,
+                    v=value,
+                    a=a,
+                    b=b,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    query_start_loc=query_start_loc,
+                    intermediate_states_buffer=intermediate_state_cache,
+                    intermediate_state_indices=intermediate_state_indices,
+                    cache_steps=forward_batch.spec_info.draft_token_num,
+                    retrieve_parent_token=retrieve_parent_token,
+                )
         else:
             g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(

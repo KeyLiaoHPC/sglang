@@ -67,6 +67,13 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
+from sglang.srt.layers.quantization.sm70_fp8_moe import (
+    apply_sm70_fp8_moe_turbomind,
+    can_use_sm70_fp8_moe,
+    can_use_sm70_fp8_moe_turbomind,
+    prepare_sm70_fp8_moe_turbomind,
+    sm70_fp8_moe_turbomind_covers,
+)
 from sglang.srt.layers.quantization.sm70_turbomind_fp8 import (
     apply_sm70_turbomind_fp8_fused_silu_and_mul,
     apply_sm70_turbomind_fp8_linear,
@@ -98,6 +105,7 @@ from sglang.srt.utils import (
     is_sm100_supported,
     is_sm120_supported,
     log_info_on_rank0,
+    print_info_once,
     print_warning_once,
     set_weight_attrs,
     use_intel_amx_backend,
@@ -874,6 +882,15 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         )
         self.is_fp4_expert = self.quant_config.is_fp4_experts
         self.with_bias = False
+        self.use_sm70_fp8_moe = False
+        self.use_sm70_fp8_moe_turbomind = False
+        if _is_cuda:
+            self.use_sm70_fp8_moe = can_use_sm70_fp8_moe(
+                self.quant_config.weight_block_size
+            )
+            self.use_sm70_fp8_moe_turbomind = can_use_sm70_fp8_moe_turbomind(
+                self.quant_config.weight_block_size
+            )
         if get_moe_runner_backend().is_cutlass():
             assert (
                 cutlass_fp8_supported()
@@ -1169,6 +1186,28 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w2_input_scale = None
 
     def process_weights_after_loading_block_quant(self, layer: Module) -> None:
+        if self.use_sm70_fp8_moe:
+            layer.w13_weight_scale_inv = torch.nn.Parameter(
+                layer.w13_weight_scale_inv.data.to(torch.float32).contiguous(),
+                requires_grad=False,
+            )
+            layer.w2_weight_scale_inv = torch.nn.Parameter(
+                layer.w2_weight_scale_inv.data.to(torch.float32).contiguous(),
+                requires_grad=False,
+            )
+            if self.use_sm70_fp8_moe_turbomind:
+                prepare_sm70_fp8_moe_turbomind(layer, self.moe_runner_config.top_k)
+                print_info_once(
+                    "SM70 (V100): using TurboMind grouped block-FP8 MoE "
+                    "(FP16 activations, s884 HMMA over E4M3 weights)."
+                )
+                return
+            print_info_once(
+                "SM70 (V100): using Triton W8A16 block-FP8 MoE "
+                "(FP16 activations, software E4M3 decode)."
+            )
+            return
+
         # AMD FP4 experts: use aiter's native MXFP4 MoE path
         if _use_aiter and self.is_fp4_expert:
             fp4_weight_dtype = _require_fp4_dtype()
@@ -1806,12 +1845,25 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             pass
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
+        if getattr(layer, "sm70_fp8_turbomind", False):
+            raise RuntimeError(
+                "SM70 TurboMind block-FP8 experts are packed in the s884 "
+                "layout and cannot feed the Triton MoE kernel."
+            )
+        w13 = layer.w13_weight
+        w2 = layer.w2_weight
+        if self.use_sm70_fp8_moe:
+            if w13.dtype == torch.float8_e4m3fn:
+                w13 = w13.view(torch.uint8)
+            if w2.dtype == torch.float8_e4m3fn:
+                w2 = w2.view(torch.uint8)
         return TritonMoeQuantInfo(
-            w13_weight=layer.w13_weight,
-            w2_weight=layer.w2_weight,
+            w13_weight=w13,
+            w2_weight=w2,
             b13=getattr(layer, "w13_weight_bias", None),
             b2=getattr(layer, "w2_weight_bias", None),
-            use_fp8_w8a8=True,
+            use_fp8_w8a8=not self.use_sm70_fp8_moe,
+            use_fp8_w8a16=self.use_sm70_fp8_moe,
             w13_scale=(
                 layer.w13_weight_scale_inv
                 if self.block_quant
@@ -1820,8 +1872,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             w2_scale=(
                 layer.w2_weight_scale_inv if self.block_quant else layer.w2_weight_scale
             ),
-            a13_scale=layer.w13_input_scale,
-            a2_scale=layer.w2_input_scale,
+            a13_scale=None if self.use_sm70_fp8_moe else layer.w13_input_scale,
+            a2_scale=None if self.use_sm70_fp8_moe else layer.w2_input_scale,
             block_shape=self.quant_config.weight_block_size,
         )
 
@@ -1835,6 +1887,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         moe_runner_config = self.moe_runner_config
+
+        if getattr(layer, "sm70_fp8_turbomind", False):
+            # The checkpoint bytes were repacked into the s884 layout at load,
+            # so the Triton kernel can no longer read them. Refuse rather than
+            # fall through to a path that would silently return garbage.
+            if not sm70_fp8_moe_turbomind_covers(moe_runner_config):
+                raise RuntimeError(
+                    "SM70 TurboMind block-FP8 MoE does not cover this runner "
+                    "config. Re-run with SGLANG_SM70_FP8_MOE_BACKEND=triton."
+                )
+            topk_weights, topk_ids, _ = dispatch_output.topk_output
+            output = apply_sm70_fp8_moe_turbomind(layer, x, topk_weights, topk_ids)
+            return StandardCombineInput(hidden_states=output)
 
         if use_intel_amx_backend(layer):
             from sglang.srt.layers.moe.topk import apply_topk_weights_cpu
