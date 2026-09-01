@@ -1,6 +1,6 @@
 **Notes on 2026-09-01 by KeyLiaoHPC**
 
-Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4). Max concurrency at 4; do not add graph sizes above 4.
+Qwen3.8-Flash-Next FP8 on 8xV100-SXM3 (one NVLink island, TP8+EP8, EAGLE 3/1/3, CUDA graphs 1/2/4). Max concurrency at 4; do not add graph sizes above 4.
 
  Live v2rc4 on GPU 0–7 / port 31245 (TurboMind grouped FP8 MoE, QSA MTP index-share off) is the working bar for optimization. Measured performance:
 
@@ -16,7 +16,7 @@ Specifications:
 
 Let your agent install TurboMind and this repo. Startup is the flat script [scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc4.sh](scripts/sglang_serve_v100_qwen38_flash_next_fp8_dgx2_v2rc4.sh). Change the paths for your machine. Stop with `fuser -k 8000/tcp` only (never `pkill -f`). There is also a script for BF16 weight ONLY FOR EXPERIMENT. The variability and tailed latency in allreduce leads to heavy performance degradation when using 16 V100s for serving a single model.
 
-On in this recipe: TurboMind grouped FP8 MoE (`SGLANG_SM70_FP8_MOE=1`, backend `auto`), QSA FA-V100, SPEC_V2, Custom AR `1stage` + `NCCL_P2P_LEVEL=NVL`, attn-TP n-gram, MTP QSA index-share off, compiled HC RMSNorm (`SGLANG_SM70_COMPILE_HC_NORM=1`), EAGLE 3/1/4, CUDA graphs 1/2/4, PLE host offload, `--context-length 208000`. Left off (measured, do not flip expecting a decode win): PLE prefetch, Triton grouped RMSNorm, HC GEMM autotune.
+On in this recipe: TurboMind grouped FP8 MoE (`SGLANG_SM70_FP8_MOE=1`, backend `auto`), QSA FA-V100, SPEC_V2, Custom AR `1stage` + `NCCL_P2P_LEVEL=NVL`, attn-TP n-gram, MTP QSA index-share off, compiled HC RMSNorm (`SGLANG_SM70_COMPILE_HC_NORM=1`), `--enable-multimodal`, EAGLE 3/1/3 (draft tokens **3**), CUDA graphs 1/2/4, PLE host offload, `--context-length 208000`. Left off (measured, do not flip expecting a decode win): PLE prefetch, Triton grouped RMSNorm, HC GEMM autotune.
 
 ```bash
 export CUDA_HOME=/path/to/cuda

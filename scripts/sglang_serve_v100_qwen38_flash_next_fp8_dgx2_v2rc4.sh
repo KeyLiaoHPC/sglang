@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Qwen3.8-Flash-Next FP8 v2 RC4 — portable one-file launcher.
-# 8x V100, default GPU 0-7 / NUMA 0, TP8+EP8, EAGLE 3/1/4, CUDA graphs 1/2/4.
+# 8x V100, default GPU 0-7 / NUMA 0, TP8+EP8, EAGLE 3/1/3, CUDA graphs 1/2/4.
 # TurboMind grouped FP8 MoE + MTP QSA index-share off + compiled HC RMSNorm.
 # Site paths come from the environment. Stop with: fuser -k ${PORT}/tcp
 # (never pkill -f). Unset NUMA_NODES to let sglang detect affinity.
