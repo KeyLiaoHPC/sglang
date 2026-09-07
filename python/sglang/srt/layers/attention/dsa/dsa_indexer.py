@@ -41,6 +41,17 @@ from sglang.srt.utils import (
 
 logger = logging.getLogger(__name__)
 
+
+def _sm70_dsa_page_size_ok(page_size: int) -> bool:
+    try:
+        from sglang.srt.utils.common import get_device_sm
+
+        if get_device_sm() == 70:
+            return page_size in (1, 16, 64)
+    except Exception:
+        pass
+    return page_size == 64
+
 global _use_multi_stream
 _is_cuda = is_cuda()
 _is_hip = is_hip()
@@ -336,11 +347,27 @@ class Indexer(MultiPlatformOp):
             self.cp_size = None
             self.cp_rank = None
         if _is_cuda:
-            self.sm_count = deep_gemm.get_num_sms()
-            self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
-            pp_size = get_global_server_args().pp_size
-            self.logits_with_pp_recv = pp_size > 1 and not get_pp_group().is_last_rank
+            try:
+                from sglang.srt.utils.common import get_device_sm
+
+                _sm = get_device_sm()
+            except Exception:
+                _sm = 0
+            self._sm70_kpool = _sm == 70
+            if self._sm70_kpool:
+                # V100 SXM3 has 80 SMs. DeepGEMM is not available on sm70.
+                self.sm_count = 80
+                self.half_device_sm_count = 40
+                self.logits_with_pp_recv = False
+            else:
+                self.sm_count = deep_gemm.get_num_sms()
+                self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
+                pp_size = get_global_server_args().pp_size
+                self.logits_with_pp_recv = (
+                    pp_size > 1 and not get_pp_group().is_last_rank
+                )
         else:
+            self._sm70_kpool = False
             self.logits_with_pp_recv = False
 
         self.wq_b = ReplicatedLinear(
@@ -579,7 +606,9 @@ class Indexer(MultiPlatformOp):
                     page_size == 1
                 ), f"HIP legacy DSA path requires page_size == 1, got {page_size}"
         else:
-            assert page_size == 64, "only support page size 64"
+            assert _sm70_dsa_page_size_ok(
+                page_size
+            ), f"unsupported DSA page_size={page_size}"
         # NOTE(dark): this support extend/decode/decode+graph
         if _is_hip and not _use_aiter_preshuffle:
             block_tables = metadata.get_page_table_1()
@@ -756,7 +785,9 @@ class Indexer(MultiPlatformOp):
                     page_size == 1
                 ), f"HIP legacy DSA path requires page_size == 1, got {page_size}"
         else:
-            assert page_size == 64, "only support page size 64"
+            assert _sm70_dsa_page_size_ok(
+                page_size
+            ), f"unsupported DSA page_size={page_size}"
 
         assert len(weights.shape) == 3
         assert (
@@ -915,6 +946,77 @@ class Indexer(MultiPlatformOp):
 
         return topk_result
 
+    def _forward_cuda_sm70_kpool(
+        self,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        metadata: BaseIndexerMetadata,
+        return_indices: bool,
+    ) -> Optional[torch.Tensor]:
+        """Portable FP16 kpool indexer for sm70.
+
+        Below ``index_topk`` this is the identity (dense oracle). Above it,
+        score the current queries against 4-way pooled keys in torch and
+        gather the top-2048 slots. DeepGEMM / FlashMLA are not used.
+        """
+        from sglang.srt.layers.attention.dsa.kpool_compress import (
+            kpool_compress_keys,
+            topk_gather,
+        )
+        from sglang.srt.layers.attention.dsa.triton_kernel import act_quant
+
+        query, key = self._get_q_k_bf16(
+            q_lora, x, positions, False, forward_batch=forward_batch
+        )
+        if not forward_batch.out_cache_loc.is_contiguous():
+            forward_batch.out_cache_loc = forward_batch.out_cache_loc.contiguous()
+        self._store_index_k_cache(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            key=key,
+            act_quant=act_quant,
+        )
+        if not return_indices:
+            return None
+        seq_lens_expanded = metadata.get_seqlens_expanded()
+        max_kv = int(seq_lens_expanded.max().item())
+        if max_kv <= self.index_topk:
+            dummy_logits = torch.zeros(
+                seq_lens_expanded.shape[0],
+                self.index_topk,
+                dtype=torch.float32,
+                device=query.device,
+            )
+            return metadata.topk_transform(dummy_logits, self.index_topk)
+
+        # query: [T, H, D] or [T, D]; key: [T, D]
+        q = query.float()
+        k = key.float()
+        if q.dim() == 3:
+            q = q.mean(dim=1)
+        if k.dim() == 3:
+            k = k.mean(dim=1)
+        pooled = kpool_compress_keys(k, kpool=4, always_select_tail=True)
+        scores = q @ pooled.T
+        _gathered, idx = topk_gather(
+            pooled.unsqueeze(0).expand(q.shape[0], -1, -1),
+            scores,
+            topk=self.index_topk,
+        )
+        # Pad to index_topk with -1 like the CUDA naive topk path.
+        if idx.shape[-1] < self.index_topk:
+            pad = torch.full(
+                (idx.shape[0], self.index_topk - idx.shape[-1]),
+                -1,
+                device=idx.device,
+                dtype=idx.dtype,
+            )
+            idx = torch.cat([idx, pad], dim=-1)
+        return idx
+
     def _forward_cuda_k_only(
         self,
         x: torch.Tensor,
@@ -975,7 +1077,9 @@ class Indexer(MultiPlatformOp):
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
 
         page_size = get_token_to_kv_pool().page_size
-        assert page_size == 64, "only support page size 64"
+        assert _sm70_dsa_page_size_ok(
+            page_size
+        ), f"unsupported DSA page_size={page_size}"
         assert len(weights.shape) == 3
         weights = weights.squeeze(-1)
         k_fp8_list = []
@@ -1124,7 +1228,9 @@ class Indexer(MultiPlatformOp):
             from sglang.srt.layers.attention.dsa.tilelang_kernel import fp8_index
 
         page_size = get_token_to_kv_pool().page_size
-        assert page_size == 64, "only support page size 64"
+        assert _sm70_dsa_page_size_ok(
+            page_size
+        ), f"unsupported DSA page_size={page_size}"
 
         assert len(weights.shape) == 3
         weights = weights.squeeze(-1)
@@ -1346,6 +1452,19 @@ class Indexer(MultiPlatformOp):
                 layer_id,
                 act_quant,
                 enable_dual_stream,
+                metadata,
+                return_indices,
+            )
+            topk_result = _broadcast_indexer_topk_from_rank0(topk_result)
+            return maybe_capture_indexer_topk(layer_id, topk_result)
+
+        if getattr(self, "_sm70_kpool", False):
+            topk_result = self._forward_cuda_sm70_kpool(
+                x,
+                q_lora,
+                positions,
+                forward_batch,
+                layer_id,
                 metadata,
                 return_indices,
             )

@@ -66,10 +66,14 @@ from sglang.srt.layers.quantization.fp8_utils import (
     requant_weight_ue8m0_inplace,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
-from sglang.srt.layers.quantization.marlin_utils_fp8 import prepare_fp8_layer_for_marlin
+from sglang.srt.layers.quantization.marlin_utils_fp8 import (
+    prepare_fp8_layer_for_marlin,
+    prepare_moe_fp8_layer_for_marlin,
+)
 from sglang.srt.layers.quantization.sm70_fp8_moe import (
     apply_sm70_fp8_moe_turbomind,
     can_use_sm70_fp8_moe,
+    can_use_sm70_fp8_moe_marlin,
     can_use_sm70_fp8_moe_turbomind,
     prepare_sm70_fp8_moe_turbomind,
     sm70_fp8_moe_turbomind_covers,
@@ -884,8 +888,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         self.with_bias = False
         self.use_sm70_fp8_moe = False
         self.use_sm70_fp8_moe_turbomind = False
+        self.use_sm70_fp8_moe_marlin = False
         if _is_cuda:
             self.use_sm70_fp8_moe = can_use_sm70_fp8_moe(
+                self.quant_config.weight_block_size
+            )
+            self.use_sm70_fp8_moe_marlin = can_use_sm70_fp8_moe_marlin(
                 self.quant_config.weight_block_size
             )
             self.use_sm70_fp8_moe_turbomind = can_use_sm70_fp8_moe_turbomind(
@@ -1195,6 +1203,21 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 layer.w2_weight_scale_inv.data.to(torch.float32).contiguous(),
                 requires_grad=False,
             )
+            if self.use_sm70_fp8_moe_marlin:
+                try:
+                    prepare_moe_fp8_layer_for_marlin(layer, size_k_first=False)
+                    layer.sm70_fp8_marlin = True
+                    print_info_once(
+                        "SM70 (V100): using Marlin FP8 MoE "
+                        "(marlin_v100 moe_wna16, group-128 scales)."
+                    )
+                    return
+                except Exception as exc:
+                    layer.sm70_fp8_marlin = False
+                    print_info_once(
+                        "SM70 (V100): Marlin FP8 MoE prepare failed "
+                        f"({type(exc).__name__}: {exc}); falling back."
+                    )
             if self.use_sm70_fp8_moe_turbomind:
                 prepare_sm70_fp8_moe_turbomind(layer, self.moe_runner_config.top_k)
                 print_info_once(
@@ -1887,6 +1910,28 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         x = dispatch_output.hidden_states
         moe_runner_config = self.moe_runner_config
+
+        if getattr(layer, "sm70_fp8_marlin", False):
+            from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import (
+                fused_marlin_moe,
+            )
+
+            topk_output = dispatch_output.topk_output
+            output = fused_marlin_moe(
+                hidden_states=x,
+                w1=layer.w13_weight,
+                w2=layer.w2_weight,
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+                gating_output=topk_output.router_logits,
+                topk_weights=topk_output.topk_weights,
+                topk_ids=topk_output.topk_ids,
+                workspace=getattr(layer, "workspace", None),
+                num_bits=8,
+                routed_scaling_factor=moe_runner_config.routed_scaling_factor,
+                clamp_limit=moe_runner_config.swiglu_limit,
+            )
+            return StandardCombineInput(hidden_states=output)
 
         if getattr(layer, "sm70_fp8_turbomind", False):
             # The checkpoint bytes were repacked into the s884 layout at load,

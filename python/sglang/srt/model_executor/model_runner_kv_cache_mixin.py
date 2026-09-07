@@ -595,7 +595,7 @@ class ModelRunnerKVCacheMixin:
                     start_layer=self.start_layer,
                     end_layer=self.end_layer,
                 )
-        elif self.use_mla_backend and is_dsa_model:
+        elif self.use_mla_backend and is_dsa_model and not self.mambaish_config:
             PoolCls = (
                 HiSparseDSATokenToKVPool if self.enable_hisparse else DSATokenToKVPool
             )
@@ -690,6 +690,25 @@ class ModelRunnerKVCacheMixin:
                         "kv_lora_rank": self.model_config.kv_lora_rank,
                         "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
                     }
+                    if is_dsa_model:
+                        full_ids = (
+                            [0]
+                            if self.is_draft_worker
+                            else [
+                                i
+                                for i in config.full_attention_layer_ids
+                                if self.start_layer <= i < self.end_layer
+                            ]
+                        )
+                        extra_args["use_dsa"] = True
+                        extra_args["index_head_dim"] = get_dsa_index_head_dim(
+                            self.model_config.hf_config
+                        )
+                        extra_args["kv_cache_dim"] = self.calculate_mla_kv_cache_dim()
+                        extra_args["skip_topk_layers"] = [
+                            dsa_layer_skips_topk(self.model_config.hf_config, lid)
+                            for lid in full_ids
+                        ]
                 from sglang.srt.layers.attention.qsa.config import (
                     QSA_VARIANT_TOKENWISE,
                     parse_qsa_profile,

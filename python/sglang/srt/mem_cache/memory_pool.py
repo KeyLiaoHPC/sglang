@@ -1664,8 +1664,12 @@ class HybridLinearKVPool(KVCache):
         enable_memory_saver: bool = False,
         # TODO: refactor mla related args
         use_mla: bool = False,
+        use_dsa: bool = False,
         kv_lora_rank: int = None,
         qk_rope_head_dim: int = None,
+        index_head_dim: int = 128,
+        kv_cache_dim: int = None,
+        skip_topk_layers: Optional[List[bool]] = None,
         start_layer: Optional[int] = None,
         **kwargs,
     ):
@@ -1682,6 +1686,7 @@ class HybridLinearKVPool(KVCache):
         # TODO MHATransposedTokenToKVPool if enable_kvcache_transpose is True
         assert not enable_kvcache_transpose
         self.use_mla = use_mla
+        self.use_dsa = bool(use_dsa)
         if not use_mla:
 
             TokenToKVPoolClass = MHATokenToKVPool
@@ -1704,6 +1709,23 @@ class HybridLinearKVPool(KVCache):
                 layer_num=self.full_layer_nums,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
+            )
+        elif self.use_dsa:
+            dsa_dim = kv_cache_dim
+            if dsa_dim is None and kv_lora_rank is not None:
+                dsa_dim = kv_lora_rank + (qk_rope_head_dim or 0)
+            self.full_kv_pool = DSATokenToKVPool(
+                size=size,
+                page_size=self.page_size,
+                dtype=dtype,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                layer_num=self.full_layer_nums,
+                device=device,
+                index_head_dim=index_head_dim,
+                enable_memory_saver=enable_memory_saver,
+                kv_cache_dim=dsa_dim,
+                skip_topk_layers=skip_topk_layers,
             )
         else:
 
@@ -1875,6 +1897,47 @@ class HybridLinearKVPool(KVCache):
         assert self.use_mla, "get_mla_kv_buffer called when use_mla is False"
         with self._transfer_id_context(layer):
             return self.full_kv_pool.get_mla_kv_buffer(layer, loc, dst_dtype)
+
+    def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_with_scale_buffer(layer_id)
+
+    def get_index_k_continuous(self, layer_id: int, seq_len: int, page_indices: torch.Tensor):
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_continuous(layer_id, seq_len, page_indices)
+
+    def get_index_k_scale_continuous(
+        self, layer_id: int, seq_len: int, page_indices: torch.Tensor
+    ):
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_scale_continuous(
+            layer_id, seq_len, page_indices
+        )
+
+    def get_index_k_scale_buffer(
+        self,
+        layer_id: int,
+        seq_len_tensor: torch.Tensor,
+        page_indices: torch.Tensor,
+        seq_len_sum: int,
+        max_seq_len: int,
+    ):
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.get_index_k_scale_buffer(
+            layer_id, seq_len_tensor, page_indices, seq_len_sum, max_seq_len
+        )
+
+    def set_index_k_scale_buffer(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        index_k_scale: torch.Tensor,
+    ) -> None:
+        layer_id = self._transfer_full_attention_id(layer_id)
+        return self.full_kv_pool.set_index_k_scale_buffer(
+            layer_id, loc, index_k, index_k_scale
+        )
 
 
 class MLATokenToKVPool(KVCache):
@@ -2306,7 +2369,20 @@ class DSATokenToKVPool(MLATokenToKVPool):
                     self.page_size == 1
                 ), f"HIP legacy DSA path requires page_size == 1, got {self.page_size}"
         else:
-            assert self.page_size == 64
+            try:
+                from sglang.srt.utils.common import get_device_sm
+
+                sm = get_device_sm()
+            except Exception:
+                sm = 0
+            if sm == 70:
+                assert self.page_size in (
+                    1,
+                    16,
+                    64,
+                ), f"SM70 DSA pool accepts page_size in {{1,16,64}}, got {self.page_size}"
+            else:
+                assert self.page_size == 64
         with (
             torch.cuda.use_mem_pool(self.custom_mem_pool)
             if self.custom_mem_pool

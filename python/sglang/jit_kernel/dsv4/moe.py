@@ -170,11 +170,29 @@ def mega_moe_pre_dispatch(
     )
 
 
+def _silu_and_mul_clamp_eager(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    swiglu_limit: float,
+) -> None:
+    """FP16/CPU fallback. The JIT kernel casts through bf16, which sm70 cannot compile."""
+    half = input.shape[-1] // 2
+    gate = input[..., :half].clamp(max=swiglu_limit)
+    up = input[..., half:].clamp(min=-swiglu_limit, max=swiglu_limit)
+    torch.mul(torch.nn.functional.silu(gate), up, out=output)
+
+
 def silu_and_mul_clamp(
     input: torch.Tensor,
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
+    if (
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability()[0] < 8
+    ):
+        _silu_and_mul_clamp_eager(input, output, float(swiglu_limit))
+        return
     module = _jit_silu_and_mul_clamp_module(input.dtype)
     module.run(input, output, float(swiglu_limit))
 

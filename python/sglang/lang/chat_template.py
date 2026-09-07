@@ -520,6 +520,20 @@ register_chat_template(
     )
 )
 
+register_chat_template(
+    ChatTemplate(
+        name="glm5-next",
+        default_system_prompt=None,
+        role_prefix_and_suffix={
+            "system": ("<|system|>\n", "\n"),
+            "user": ("<|user|>\n", "\n"),
+            "assistant": ("<|assistant|>\n", "\n"),
+        },
+        style=ChatTemplateStyle.PLAIN,
+        stop_str=["<|user|>", "<|endoftext|>", "<|observation|>"],
+    )
+)
+
 # Reference: https://huggingface.co/docs/transformers/main/model_doc/glm4_v#usage-example
 register_chat_template(
     ChatTemplate(
@@ -599,6 +613,8 @@ def match_chat_ml(model_path: str):
         return "chatml"
     if re.search(r"qwen.*vl", model_path, re.IGNORECASE):
         return "qwen2-vl"
+    if re.search(r"glm[-_]?5(\.\d+)?[-_]?flash|glm5[-_]?next", model_path, re.IGNORECASE):
+        return "glm5-next"
     if re.search(r"glm[-_]?4(\.\d+)?v", model_path, re.IGNORECASE):
         return "glm-4v"
     if re.search(r"qwen.*(chat|instruct)", model_path, re.IGNORECASE) and not re.search(

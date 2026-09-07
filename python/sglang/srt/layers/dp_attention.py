@@ -201,6 +201,23 @@ def get_local_dp_buffer(group: GroupCoordinator) -> torch.Tensor:
     return _DpGatheredBufferWrapper.get_local_dp_buffer(group=group)
 
 
+def get_local_dp_buffer_mhc(group: GroupCoordinator, hc_mult: int = 1) -> torch.Tensor:
+    """Local DP buffer whose last dim is hidden_size * hc_mult."""
+    if hc_mult == 1:
+        return get_local_dp_buffer(group)
+    with use_symmetric_memory(
+        group, disabled=not _DpGatheredBufferWrapper._dp_max_padding
+    ):
+        return torch.empty(
+            (
+                _DpGatheredBufferWrapper._local_dp_buffer_len,
+                _DpGatheredBufferWrapper._hidden_size * hc_mult,
+            ),
+            dtype=_DpGatheredBufferWrapper._dtype,
+            device=_DpGatheredBufferWrapper._device,
+        )
+
+
 def get_global_dp_buffer_len() -> int:
     return _DpGatheredBufferWrapper.get_global_dp_buffer_len()
 

@@ -2217,6 +2217,12 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         config = self.model_config.hf_config
         if isinstance(config, KimiLinearConfig):
             return config
+        from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
+
+        if isinstance(config, Glm5NextConfig):
+            return config.text_config
+        if isinstance(config, Glm5NextTextConfig):
+            return config
         return None
 
     def _get_linear_attn_registry_result(self):
@@ -2276,6 +2282,8 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                 self.kv_cache_dtype = torch.float8_e4m3fn
         elif self.server_args.kv_cache_dtype in ("bf16", "bfloat16"):
             self.kv_cache_dtype = torch.bfloat16
+        elif self.server_args.kv_cache_dtype in ("fp16", "f16", "float16"):
+            self.kv_cache_dtype = torch.float16
         elif self.server_args.kv_cache_dtype == "fp4_e2m1":
             if hasattr(torch, "float4_e2m1fn_x2"):
                 self.kv_cache_dtype = torch.float4_e2m1fn_x2
@@ -2411,17 +2419,28 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         ):
             major, _ = torch.cuda.get_device_capability()
             if major == 7:
-                # TileLang's paged-prefill cache key contains the request batch
-                # size.  Warm both the overwhelmingly common first-chat batch
-                # of one and the existing two-request shape before readiness.
-                max_warmup_bs = self.server_args.max_running_requests
-                warmup_batch_sizes = (
-                    bs
-                    for bs in (1, 2)
-                    if max_warmup_bs is None or bs <= max_warmup_bs
-                )
-                for warmup_bs in warmup_batch_sizes:
-                    self._warmup_prefill_kernels_extends(warmup_bs)
+                # Hybrid KDA/Mamba forwards compile many Triton kernels and
+                # can fail per-rank. A try/except then lets finished ranks
+                # hit the next NCCL collective while a slow rank is still
+                # inside model.forward. Skip that warmup here; first request
+                # still compiles, but all ranks stay on the same path.
+                if self.mambaish_config is not None:
+                    logger.info(
+                        "Skip SM70 prefill kernel warmup for hybrid linear/"
+                        "Mamba models to keep TP ranks aligned."
+                    )
+                else:
+                    # TileLang's paged-prefill cache key contains the request batch
+                    # size.  Warm both the overwhelmingly common first-chat batch
+                    # of one and the existing two-request shape before readiness.
+                    max_warmup_bs = self.server_args.max_running_requests
+                    warmup_batch_sizes = (
+                        bs
+                        for bs in (1, 2)
+                        if max_warmup_bs is None or bs <= max_warmup_bs
+                    )
+                    for warmup_bs in warmup_batch_sizes:
+                        self._warmup_prefill_kernels_extends(warmup_bs)
 
     def _warmup_sm70_flashinfer_sampling(self):
         """Build/load FlashInfer's SM70 sampling module before the first chat.

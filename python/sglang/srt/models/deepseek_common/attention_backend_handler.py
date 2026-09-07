@@ -169,6 +169,13 @@ def handle_attention_dsa(attn, forward_batch):
     return AttnForwardMethod.MLA
 
 
+def handle_attention_flash_attn_v100(attn, forward_batch):
+    # SM70 has no FlashMLA. The hybrid/MLA token pool stores latent KV
+    # (kv_lora_rank, 1 head). The triton default would pick MHA (256-d)
+    # on prefix-free extend and then read a 512-d cache.
+    return _dispatch_mla_subtype(attn, forward_batch)
+
+
 def handle_attention_triton(attn, forward_batch):
     if is_in_piecewise_cuda_graph():
         return AttnForwardMethod.MLA
@@ -204,4 +211,5 @@ AttentionBackendRegistry.register(
     "nsa", handle_attention_dsa
 )  # Deprecated alias; use "dsa"
 AttentionBackendRegistry.register("triton", handle_attention_triton)
+AttentionBackendRegistry.register("flash_attn_v100", handle_attention_flash_attn_v100)
 AttentionBackendRegistry.register("intel_xpu", handle_attention_intel_xpu)

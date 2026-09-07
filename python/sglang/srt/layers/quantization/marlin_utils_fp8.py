@@ -273,9 +273,19 @@ def prepare_moe_fp8_layer_for_marlin(
             if not size_k_first:
                 qweight = qweight.T.contiguous()
 
-            marlin_qweight = gptq_marlin_repack(
-                b_q_weight=qweight, perm=perm, size_k=size_k, size_n=size_n, num_bits=8
-            )
+            sm70_gptq_repack, _ = _sm70_marlin_v100_repack_ops()
+            if sm70_gptq_repack is not None:
+                marlin_qweight = sm70_gptq_repack(
+                    qweight, perm, size_k, size_n, 8
+                )
+            else:
+                marlin_qweight = gptq_marlin_repack(
+                    b_q_weight=qweight,
+                    perm=perm,
+                    size_k=size_k,
+                    size_n=size_n,
+                    num_bits=8,
+                )
             tensor_list.append(marlin_qweight)
 
         weight = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
@@ -333,10 +343,14 @@ def prepare_moe_fp8_layer_for_marlin(
             # size_n may not divisible by block_size[0]
             scales = scales[..., :size_n].contiguous()
 
+        sm70_gptq_repack, _ = _sm70_marlin_v100_repack_ops()
         for i in range(e):
-            marlin_scales = marlin_permute_scales(
-                s=scales[i], size_k=size_k, size_n=size_n, group_size=group_size
-            )
+            if sm70_gptq_repack is not None:
+                marlin_scales = scales[i].reshape(-1, size_n).contiguous()
+            else:
+                marlin_scales = marlin_permute_scales(
+                    s=scales[i], size_k=size_k, size_n=size_n, group_size=group_size
+                )
             tensor_list.append(marlin_scales)
 
         scales = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)

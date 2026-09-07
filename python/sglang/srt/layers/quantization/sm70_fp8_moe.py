@@ -121,12 +121,33 @@ def _load_ops() -> bool:
 
 def sm70_fp8_moe_backend() -> str:
     backend = envs.SGLANG_SM70_FP8_MOE_BACKEND.get().lower()
-    if backend not in ("auto", "turbomind", "triton"):
+    if backend not in ("auto", "turbomind", "triton", "marlin"):
         raise ValueError(
-            "SGLANG_SM70_FP8_MOE_BACKEND must be auto, turbomind, or triton; "
-            f"got {backend!r}."
+            "SGLANG_SM70_FP8_MOE_BACKEND must be auto, turbomind, triton, "
+            f"or marlin; got {backend!r}."
         )
     return backend
+
+
+def can_use_sm70_fp8_moe_marlin(
+    weight_block_size: Optional[list[int]],
+) -> bool:
+    """Opt-in Marlin FP8 MoE on SM70. TurboMind remains the auto default."""
+    if not can_use_sm70_fp8_moe(weight_block_size):
+        return False
+    force = os.environ.get("SGLANG_FORCE_FP8_MARLIN", "0") == "1"
+    backend = sm70_fp8_moe_backend()
+    if not force and backend != "marlin":
+        return False
+    try:
+        from sglang.srt.layers.quantization.marlin_utils import (
+            _sm70_marlin_v100_repack_ops,
+        )
+
+        repack, _ = _sm70_marlin_v100_repack_ops()
+        return repack is not None
+    except Exception:
+        return False
 
 
 def can_use_sm70_fp8_moe_turbomind(

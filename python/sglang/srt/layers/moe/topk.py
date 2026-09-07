@@ -1395,6 +1395,19 @@ def _post_process_topk_ids(
             N,  # base id for shared experts
         )
 
+    # CUDA/Triton already appended the fused shared column in biased_grouped_topk
+    # (effective weight 1.0 per rank after routed_scaling). Every EP rank computes
+    # that shared expert and allreduces, so scale by 1/ep_size. AITER writes the
+    # shared column above with scale_factor already applied; do not multiply twice.
+    elif (
+        num_fused_shared_experts > 0
+        and fused_shared_experts_scaling_factor is not None
+    ):
+        topk_weights = topk_weights.clone()
+        topk_weights[:, -num_fused_shared_experts:] *= (
+            fused_shared_experts_scaling_factor
+        )
+
     # DeepEP: remap to interleaved expert layout where each rank's shared
     # expert has a unique ID for dispatch routing.
     if num_fused_shared_experts > 0 and is_deepep_class_backend():

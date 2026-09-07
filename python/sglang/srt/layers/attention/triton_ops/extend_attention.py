@@ -105,11 +105,14 @@ def _get_block_sizes_for_extend_attention(Lq: int, Lv: int):
                     BLOCK_M, BLOCK_N = (64, 64)
                 else:
                     BLOCK_M, BLOCK_N = (32, 64)
+        elif _is_cuda and CUDA_CAPABILITY[0] == 7 and Lq > 256:
+            # V100 has 96KB shared memory. 32x32 at dim=512 needs 128KB.
+            BLOCK_M, BLOCK_N = (16, 16)
         else:
             # Older architectures
             BLOCK_M, BLOCK_N = (64, 64) if Lq <= 128 else (32, 32)
 
-        num_warps = 4 if Lq <= 64 else 8
+        num_warps = 4 if Lq <= 64 or (_is_cuda and CUDA_CAPABILITY[0] == 7 and Lq > 256) else 8
 
     return BLOCK_DMODEL, BLOCK_DPE, BLOCK_DV, BLOCK_M, BLOCK_N, num_warps
 

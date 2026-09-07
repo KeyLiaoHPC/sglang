@@ -16,6 +16,7 @@ _BUILTIN_MTP_MODEL_ARCHS = {
     "Glm4MoeForCausalLM",
     "Glm4MoeLiteForCausalLM",
     "GlmMoeDsaForCausalLM",
+    "Glm5NextForConditionalGeneration",
     "BailingMoeForCausalLM",
     "BailingMoeV2ForCausalLM",
     "BailingMoeV2_5ForCausalLM",

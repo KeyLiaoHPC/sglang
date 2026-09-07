@@ -23,6 +23,10 @@ if is_tf32_supported:
 else:
     SOLVE_TRIL_DOT_PRECISION = tl.constexpr("ieee")
 
+# Ampere+ uses BF16 MMA in the off-diagonal dots. sm70 has no BF16 tensor
+# cores; Triton still emits those instructions and they illegal-access.
+_DOT16 = tl.bfloat16 if is_tf32_supported else tl.float16
+
 
 ################################################################################
 # Fused inter + solve_tril kernel: compute off-diagonal Akk and solve in one pass
@@ -192,10 +196,10 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
             # [BC, BK]
             b_gqn = tl.where(m_tc1[:, None], exp2(b_g1 - b_gn1[None, :]), 0)
             # [BK, BC]
-            b_kgt = tl.trans(b_k0 * exp2(b_gn1[None, :] - b_g0)).to(tl.bfloat16)
+            b_kgt = tl.trans(b_k0 * exp2(b_gn1[None, :] - b_g0)).to(_DOT16)
             # [BC, BC]
-            b_qg1 = (b_q1 * b_gqn).to(tl.bfloat16)
-            b_kg1 = (b_k1 * b_gqn).to(tl.bfloat16)
+            b_qg1 = (b_q1 * b_gqn).to(_DOT16)
+            b_kg1 = (b_k1 * b_gqn).to(_DOT16)
             b_Aqk10 += tl.dot(b_qg1, b_kgt)
             b_Akk10 += tl.dot(b_kg1, b_kgt)
 
@@ -226,14 +230,14 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                 )
                 # [BC, BK]
                 b_gqn2 = tl.where(m_tc2[:, None], exp2(b_g2 - b_gn2[None, :]), 0)
-                b_qg2 = (b_q2 * b_gqn2).to(tl.bfloat16)
-                b_kg2 = (b_k2 * b_gqn2).to(tl.bfloat16)
+                b_qg2 = (b_q2 * b_gqn2).to(_DOT16)
+                b_kg2 = (b_k2 * b_gqn2).to(_DOT16)
                 # [BK, BC]
-                b_kgt = tl.trans(b_k0 * exp2(b_gn2[None, :] - b_g0)).to(tl.bfloat16)
+                b_kgt = tl.trans(b_k0 * exp2(b_gn2[None, :] - b_g0)).to(_DOT16)
                 b_Aqk20 += tl.dot(b_qg2, b_kgt)
                 b_Akk20 += tl.dot(b_kg2, b_kgt)
                 # [BC, BC]
-                b_kgt = tl.trans(b_k1 * exp2(b_gn2[None, :] - b_g1)).to(tl.bfloat16)
+                b_kgt = tl.trans(b_k1 * exp2(b_gn2[None, :] - b_g1)).to(_DOT16)
                 # [BC, BC]
                 b_Aqk21 += tl.dot(b_qg2, b_kgt)
                 b_Akk21 += tl.dot(b_kg2, b_kgt)
@@ -265,20 +269,20 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
                     )
                     # [BC, BK]
                     b_gqn3 = tl.where(m_tc3[:, None], exp2(b_g3 - b_gn3[None, :]), 0)
-                    b_qg3 = (b_q3 * b_gqn3).to(tl.bfloat16)
-                    b_kg3 = (b_k3 * b_gqn3).to(tl.bfloat16)
+                    b_qg3 = (b_q3 * b_gqn3).to(_DOT16)
+                    b_kg3 = (b_k3 * b_gqn3).to(_DOT16)
                     # [BK, BC]
-                    b_kgt = tl.trans(b_k0 * exp2(b_gn3[None, :] - b_g0)).to(tl.bfloat16)
+                    b_kgt = tl.trans(b_k0 * exp2(b_gn3[None, :] - b_g0)).to(_DOT16)
                     # [BC, BC]
                     b_Aqk30 += tl.dot(b_qg3, b_kgt)
                     b_Akk30 += tl.dot(b_kg3, b_kgt)
                     # [BK, BC]
-                    b_kgt = tl.trans(b_k1 * exp2(b_gn3[None, :] - b_g1)).to(tl.bfloat16)
+                    b_kgt = tl.trans(b_k1 * exp2(b_gn3[None, :] - b_g1)).to(_DOT16)
                     # [BC, BC]
                     b_Aqk31 += tl.dot(b_qg3, b_kgt)
                     b_Akk31 += tl.dot(b_kg3, b_kgt)
                     # [BK, BC]
-                    b_kgt = tl.trans(b_k2 * exp2(b_gn3[None, :] - b_g2)).to(tl.bfloat16)
+                    b_kgt = tl.trans(b_k2 * exp2(b_gn3[None, :] - b_g2)).to(_DOT16)
                     # [BC, BC]
                     b_Aqk32 += tl.dot(b_qg3, b_kgt)
                     b_Akk32 += tl.dot(b_kg3, b_kgt)
@@ -370,87 +374,105 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         p_Aqk_d0 = tl.make_block_ptr(
             Aqk, (T, BT), (H * BT, 1), (i_tc0, 0), (BC, BC), (1, 0)
         )
-        p_Aqk_d1 = tl.make_block_ptr(
-            Aqk, (T, BT), (H * BT, 1), (i_tc1, BC), (BC, BC), (1, 0)
-        )
-        p_Aqk_d2 = tl.make_block_ptr(
-            Aqk, (T, BT), (H * BT, 1), (i_tc2, 2 * BC), (BC, BC), (1, 0)
-        )
-        p_Aqk_d3 = tl.make_block_ptr(
-            Aqk, (T, BT), (H * BT, 1), (i_tc3, 3 * BC), (BC, BC), (1, 0)
-        )
         tl.store(
             p_Aqk_d0, (b_Aqk_d0 * scale).to(Aqk.dtype.element_ty), boundary_check=(0, 1)
         )
-        tl.store(
-            p_Aqk_d1, (b_Aqk_d1 * scale).to(Aqk.dtype.element_ty), boundary_check=(0, 1)
-        )
-        tl.store(
-            p_Aqk_d2, (b_Aqk_d2 * scale).to(Aqk.dtype.element_ty), boundary_check=(0, 1)
-        )
-        tl.store(
-            p_Aqk_d3, (b_Aqk_d3 * scale).to(Aqk.dtype.element_ty), boundary_check=(0, 1)
-        )
-
         p_bd0 = tl.make_block_ptr(
             beta + bos * H + i_h, (T,), (H,), (i_tc0,), (BC,), (0,)
         )
-        p_bd1 = tl.make_block_ptr(
-            beta + bos * H + i_h, (T,), (H,), (i_tc1,), (BC,), (0,)
-        )
-        p_bd2 = tl.make_block_ptr(
-            beta + bos * H + i_h, (T,), (H,), (i_tc2,), (BC,), (0,)
-        )
-        p_bd3 = tl.make_block_ptr(
-            beta + bos * H + i_h, (T,), (H,), (i_tc3,), (BC,), (0,)
-        )
         b_bd0 = tl.load(p_bd0, boundary_check=(0,)).to(tl.float32)
-        b_bd1 = tl.load(p_bd1, boundary_check=(0,)).to(tl.float32)
-        b_bd2 = tl.load(p_bd2, boundary_check=(0,)).to(tl.float32)
-        b_bd3 = tl.load(p_bd3, boundary_check=(0,)).to(tl.float32)
         b_Akk_d0 = b_Akk_d0 * b_bd0[:, None]
-        b_Akk_d1 = b_Akk_d1 * b_bd1[:, None]
-        b_Akk_d2 = b_Akk_d2 * b_bd2[:, None]
-        b_Akk_d3 = b_Akk_d3 * b_bd3[:, None]
-
         p_Akkd00 = tl.make_block_ptr(
             Akkd, (T, BC), (H * BC, 1), (i_tc0, 0), (BC, BC), (1, 0)
         )
-        p_Akkd11 = tl.make_block_ptr(
-            Akkd, (T, BC), (H * BC, 1), (i_tc1, 0), (BC, BC), (1, 0)
-        )
-        p_Akkd22 = tl.make_block_ptr(
-            Akkd, (T, BC), (H * BC, 1), (i_tc2, 0), (BC, BC), (1, 0)
-        )
-        p_Akkd33 = tl.make_block_ptr(
-            Akkd, (T, BC), (H * BC, 1), (i_tc3, 0), (BC, BC), (1, 0)
-        )
         tl.store(p_Akkd00, b_Akk_d0.to(Akkd.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akkd11, b_Akk_d1.to(Akkd.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akkd22, b_Akk_d2.to(Akkd.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akkd33, b_Akk_d3.to(Akkd.dtype.element_ty), boundary_check=(0, 1))
 
+        # Remainder chunks have i_tc{1,2,3} >= T. Constructing those block
+        # pointers has illegal-accessed on sm70 even with boundary_check.
         b_Ai00 = b_Akk_d0
         b_Ai11 = b_Akk_d1
         b_Ai22 = b_Akk_d2
         b_Ai33 = b_Akk_d3
+        if i_tc1 < T:
+            p_Aqk_d1 = tl.make_block_ptr(
+                Aqk, (T, BT), (H * BT, 1), (i_tc1, BC), (BC, BC), (1, 0)
+            )
+            tl.store(
+                p_Aqk_d1,
+                (b_Aqk_d1 * scale).to(Aqk.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
+            p_bd1 = tl.make_block_ptr(
+                beta + bos * H + i_h, (T,), (H,), (i_tc1,), (BC,), (0,)
+            )
+            b_bd1 = tl.load(p_bd1, boundary_check=(0,)).to(tl.float32)
+            b_Akk_d1 = b_Akk_d1 * b_bd1[:, None]
+            p_Akkd11 = tl.make_block_ptr(
+                Akkd, (T, BC), (H * BC, 1), (i_tc1, 0), (BC, BC), (1, 0)
+            )
+            tl.store(p_Akkd11, b_Akk_d1.to(Akkd.dtype.element_ty), boundary_check=(0, 1))
+            b_Ai11 = b_Akk_d1
+        if i_tc2 < T:
+            p_Aqk_d2 = tl.make_block_ptr(
+                Aqk, (T, BT), (H * BT, 1), (i_tc2, 2 * BC), (BC, BC), (1, 0)
+            )
+            tl.store(
+                p_Aqk_d2,
+                (b_Aqk_d2 * scale).to(Aqk.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
+            p_bd2 = tl.make_block_ptr(
+                beta + bos * H + i_h, (T,), (H,), (i_tc2,), (BC,), (0,)
+            )
+            b_bd2 = tl.load(p_bd2, boundary_check=(0,)).to(tl.float32)
+            b_Akk_d2 = b_Akk_d2 * b_bd2[:, None]
+            p_Akkd22 = tl.make_block_ptr(
+                Akkd, (T, BC), (H * BC, 1), (i_tc2, 0), (BC, BC), (1, 0)
+            )
+            tl.store(p_Akkd22, b_Akk_d2.to(Akkd.dtype.element_ty), boundary_check=(0, 1))
+            b_Ai22 = b_Akk_d2
+        if i_tc3 < T:
+            p_Aqk_d3 = tl.make_block_ptr(
+                Aqk, (T, BT), (H * BT, 1), (i_tc3, 3 * BC), (BC, BC), (1, 0)
+            )
+            tl.store(
+                p_Aqk_d3,
+                (b_Aqk_d3 * scale).to(Aqk.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
+            p_bd3 = tl.make_block_ptr(
+                beta + bos * H + i_h, (T,), (H,), (i_tc3,), (BC,), (0,)
+            )
+            b_bd3 = tl.load(p_bd3, boundary_check=(0,)).to(tl.float32)
+            b_Akk_d3 = b_Akk_d3 * b_bd3[:, None]
+            p_Akkd33 = tl.make_block_ptr(
+                Akkd, (T, BC), (H * BC, 1), (i_tc3, 0), (BC, BC), (1, 0)
+            )
+            tl.store(p_Akkd33, b_Akk_d3.to(Akkd.dtype.element_ty), boundary_check=(0, 1))
+            b_Ai33 = b_Akk_d3
     else:
         p_Akk00 = tl.make_block_ptr(
             Akkd, (T, BC), (H * BC, 1), (i_tc0, 0), (BC, BC), (1, 0)
         )
-        p_Akk11 = tl.make_block_ptr(
-            Akkd, (T, BC), (H * BC, 1), (i_tc1, 0), (BC, BC), (1, 0)
-        )
-        p_Akk22 = tl.make_block_ptr(
-            Akkd, (T, BC), (H * BC, 1), (i_tc2, 0), (BC, BC), (1, 0)
-        )
-        p_Akk33 = tl.make_block_ptr(
-            Akkd, (T, BC), (H * BC, 1), (i_tc3, 0), (BC, BC), (1, 0)
-        )
         b_Ai00 = tl.load(p_Akk00, boundary_check=(0, 1)).to(tl.float32)
-        b_Ai11 = tl.load(p_Akk11, boundary_check=(0, 1)).to(tl.float32)
-        b_Ai22 = tl.load(p_Akk22, boundary_check=(0, 1)).to(tl.float32)
-        b_Ai33 = tl.load(p_Akk33, boundary_check=(0, 1)).to(tl.float32)
+        b_Ai11 = tl.zeros([BC, BC], dtype=tl.float32)
+        b_Ai22 = tl.zeros([BC, BC], dtype=tl.float32)
+        b_Ai33 = tl.zeros([BC, BC], dtype=tl.float32)
+        if i_tc1 < T:
+            p_Akk11 = tl.make_block_ptr(
+                Akkd, (T, BC), (H * BC, 1), (i_tc1, 0), (BC, BC), (1, 0)
+            )
+            b_Ai11 = tl.load(p_Akk11, boundary_check=(0, 1)).to(tl.float32)
+        if i_tc2 < T:
+            p_Akk22 = tl.make_block_ptr(
+                Akkd, (T, BC), (H * BC, 1), (i_tc2, 0), (BC, BC), (1, 0)
+            )
+            b_Ai22 = tl.load(p_Akk22, boundary_check=(0, 1)).to(tl.float32)
+        if i_tc3 < T:
+            p_Akk33 = tl.make_block_ptr(
+                Akkd, (T, BC), (H * BC, 1), (i_tc3, 0), (BC, BC), (1, 0)
+            )
+            b_Ai33 = tl.load(p_Akk33, boundary_check=(0, 1)).to(tl.float32)
 
     ################################################################################
     # forward substitution on diagonals
@@ -739,44 +761,46 @@ def chunk_kda_fwd_kernel_inter_solve_fused(
         p_Akk00 = tl.make_block_ptr(
             Akk, (T, BT), (H * BT, 1), (i_tc0, 0), (BC, BC), (1, 0)
         )
-        p_Akk10 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc1, 0), (BC, BC), (1, 0)
-        )
-        p_Akk11 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc1, BC), (BC, BC), (1, 0)
-        )
-        p_Akk20 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc2, 0), (BC, BC), (1, 0)
-        )
-        p_Akk21 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc2, BC), (BC, BC), (1, 0)
-        )
-        p_Akk22 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc2, 2 * BC), (BC, BC), (1, 0)
-        )
-        p_Akk30 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc3, 0), (BC, BC), (1, 0)
-        )
-        p_Akk31 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc3, BC), (BC, BC), (1, 0)
-        )
-        p_Akk32 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc3, 2 * BC), (BC, BC), (1, 0)
-        )
-        p_Akk33 = tl.make_block_ptr(
-            Akk, (T, BT), (H * BT, 1), (i_tc3, 3 * BC), (BC, BC), (1, 0)
-        )
-
         tl.store(p_Akk00, b_Ai00.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk10, b_Ai10.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk11, b_Ai11.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk20, b_Ai20.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk21, b_Ai21.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk22, b_Ai22.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk30, b_Ai30.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk31, b_Ai31.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk32, b_Ai32.to(Akk.dtype.element_ty), boundary_check=(0, 1))
-        tl.store(p_Akk33, b_Ai33.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+        if i_tc1 < T:
+            p_Akk10 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc1, 0), (BC, BC), (1, 0)
+            )
+            p_Akk11 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc1, BC), (BC, BC), (1, 0)
+            )
+            tl.store(p_Akk10, b_Ai10.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_Akk11, b_Ai11.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+        if i_tc2 < T:
+            p_Akk20 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc2, 0), (BC, BC), (1, 0)
+            )
+            p_Akk21 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc2, BC), (BC, BC), (1, 0)
+            )
+            p_Akk22 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc2, 2 * BC), (BC, BC), (1, 0)
+            )
+            tl.store(p_Akk20, b_Ai20.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_Akk21, b_Ai21.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_Akk22, b_Ai22.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+        if i_tc3 < T:
+            p_Akk30 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc3, 0), (BC, BC), (1, 0)
+            )
+            p_Akk31 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc3, BC), (BC, BC), (1, 0)
+            )
+            p_Akk32 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc3, 2 * BC), (BC, BC), (1, 0)
+            )
+            p_Akk33 = tl.make_block_ptr(
+                Akk, (T, BT), (H * BT, 1), (i_tc3, 3 * BC), (BC, BC), (1, 0)
+            )
+            tl.store(p_Akk30, b_Ai30.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_Akk31, b_Ai31.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_Akk32, b_Ai32.to(Akk.dtype.element_ty), boundary_check=(0, 1))
+            tl.store(p_Akk33, b_Ai33.to(Akk.dtype.element_ty), boundary_check=(0, 1))
 
 
 @triton.heuristics(

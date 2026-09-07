@@ -586,18 +586,15 @@ class DeepseekV2MoE(nn.Module):
             mla_enable_prefill_cp=mla_enable_prefill_cp,
         )
 
-        # scaling factor for fused shared experts on AMD-platform.
-        # DeepEP doesn't need this: shared expert is only computed on home rank
-        # (not all-reduced), so no 1/ep_size correction is needed.
+        # Every EP rank computes the fused shared expert and allreduces, so scale
+        # by 1/ep_size (CUDA/Triton TopK postprocess and AITER append). DeepEP
+        # skips this: shared is only computed on the home rank.
         fused_shared_experts_scaling_factor = None
         if (
             self.moe_ep_size > 1
             and self.num_fused_shared_experts > 0
             and not _is_deepep_fusion
         ):
-            # if enable_ep_moe tp_szie == ep_size, every gpu get shared experts gemm output
-            # so we scale with 1 / self.moe_ep_size in ep mode which will make it equalation as in tp mode
-            # with fused_shared_experts
             fused_shared_experts_scaling_factor = 1.0 / float(self.moe_ep_size)
 
         self.experts = get_moe_impl_class(quant_config)(
@@ -1670,19 +1667,22 @@ class DeepseekV2AttentionMLA(
         self, forward_batch: ForwardBatch
     ) -> AttnForwardMethod:
         # Determine attention backend used by current forward batch
+        args = get_global_server_args()
         if forward_batch.forward_mode.is_decode_or_idle():
-            attention_backend = get_global_server_args().decode_attention_backend
+            attention_backend = args.decode_attention_backend
         elif (
             forward_batch.forward_mode.is_target_verify()
             or forward_batch.forward_mode.is_draft_extend(include_v2=True)
         ):
             # Use the specified backend for speculative operations (both verify and draft extend)
-            if get_global_server_args().speculative_attention_mode == "decode":
-                attention_backend = get_global_server_args().decode_attention_backend
+            if args.speculative_attention_mode == "decode":
+                attention_backend = args.decode_attention_backend
             else:  # default to prefill
-                attention_backend = get_global_server_args().prefill_attention_backend
+                attention_backend = args.prefill_attention_backend
         else:
-            attention_backend = get_global_server_args().prefill_attention_backend
+            attention_backend = args.prefill_attention_backend
+        if attention_backend is None:
+            attention_backend = args.attention_backend
         self.current_attention_backend = attention_backend
 
         handler = AttentionBackendRegistry.get_handler(attention_backend)

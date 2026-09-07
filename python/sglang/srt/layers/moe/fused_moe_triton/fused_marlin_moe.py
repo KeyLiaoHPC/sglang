@@ -42,8 +42,16 @@ def get_scalar_type(num_bits: int, has_zp: bool, scales: Optional[torch.Tensor] 
     if has_zp:
         assert num_bits == 4
         return scalar_types.uint4
-    else:
-        return scalar_types.uint4b8 if num_bits == 4 else scalar_types.uint8b128
+    if (
+        not has_zp
+        and num_bits == 8
+        and scales is not None
+        and scales.dtype in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        fp8 = getattr(scalar_types, "float8_e4m3fn", None)
+        if fp8 is not None:
+            return fp8
+    return scalar_types.uint4b8 if num_bits == 4 else scalar_types.uint8b128
 
 
 def swiglu_limit_func(

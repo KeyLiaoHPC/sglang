@@ -262,7 +262,8 @@ class AttnTpContext:
         self.attn_inputs_: Optional[AttentionInputs] = None
         self.is_dsa = False
 
-    def init_context(self, q_lora_rank, is_dsa):
+    def init_context(self, q_lora_rank, is_dsa, mhc=False):
+        del mhc
         self.is_dsa = is_dsa
         self.allow_input_scattered = (
             get_global_server_args().enable_attn_tp_input_scattered
@@ -327,6 +328,21 @@ ATTN_TP_CONTEXT = AttnTpContext()
 
 def get_attn_tp_context():
     return ATTN_TP_CONTEXT
+
+
+def tp_reduce_scatter(hidden_states, residual, context):
+    """Module-level reduce-scatter used by MHCLayerCommunicator."""
+    if hidden_states.shape[0] == 0:
+        return hidden_states, hidden_states if residual is None else residual
+    assert (
+        hidden_states.shape[0] % context.tp_size == 0
+    ), f"Expected total tokens {hidden_states.shape[0]} % tp_size {context.tp_size} to be 0"
+    local_tokens = hidden_states.shape[0] // context.tp_size
+    output = hidden_states.new_empty(local_tokens, *hidden_states.shape[1:])
+    get_tp_group().reduce_scatter_tensor(output, hidden_states)
+    if residual is not None:
+        residual = residual.tensor_split(context.tp_size)[context.tp_rank]
+    return output, residual
 
 
 @dataclass

@@ -798,6 +798,15 @@ class OpenAIServingChat(OpenAIServingBase):
                 extra_template_kwargs["reasoning_effort"] = request.reasoning_effort
             if request.chat_template_kwargs:
                 extra_template_kwargs.update(request.chat_template_kwargs)
+            hf_archs = getattr(
+                getattr(self.tokenizer_manager, "model_config", None),
+                "hf_config",
+                None,
+            )
+            archs = getattr(hf_archs, "architectures", None) or []
+            if any("Glm5Next" in str(a) for a in archs):
+                extra_template_kwargs.setdefault("reasoning_effort", "max")
+                extra_template_kwargs.setdefault("clear_thinking", False)
 
             # Split apply_chat_template(tokenize=True) into render + encode so we
             # can skip add_special_tokens=False on tokenizers that don't auto-add

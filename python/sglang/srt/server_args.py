@@ -1748,6 +1748,8 @@ class ServerArgs:
         if self.kv_cache_dtype == "auto":
             if major >= 10:
                 self.kv_cache_dtype = "fp8_e4m3"
+            elif major == 7:
+                self.kv_cache_dtype = "fp16"
             else:
                 self.kv_cache_dtype = "bfloat16"
             logger.warning(
@@ -1755,10 +1757,13 @@ class ServerArgs:
             )
         if self.kv_cache_dtype == "bf16":
             self.kv_cache_dtype = "bfloat16"
+        if self.kv_cache_dtype in ("f16", "float16"):
+            self.kv_cache_dtype = "fp16"
         assert self.kv_cache_dtype in [
             "bfloat16",
             "fp8_e4m3",
-        ], "DeepSeek DSA only supports bf16/bfloat16 or fp8_e4m3 kv_cache_dtype"
+            "fp16",
+        ], "DeepSeek DSA only supports bf16/bfloat16, fp16 (sm70), or fp8_e4m3 kv_cache_dtype"
 
     def _set_default_dsa_backends(self, kv_cache_dtype: str, major: int) -> str:
         from sglang.srt.arg_groups.hisparse_hook import (
@@ -1776,6 +1781,11 @@ class ServerArgs:
         if not user_set_prefill and not user_set_decode and is_hip():
             self.dsa_prefill_backend = "tilelang"
             self.dsa_decode_backend = "tilelang"
+        elif major == 7:
+            if not user_set_prefill:
+                self.dsa_prefill_backend = "dense"
+            if not user_set_decode:
+                self.dsa_decode_backend = "dense"
         elif kv_cache_dtype == "fp8_e4m3":
             if major >= 10:
                 if not user_set_prefill:
@@ -1867,6 +1877,8 @@ class ServerArgs:
             "MistralLarge3ForCausalLM",
             "PixtralForConditionalGeneration",
             "GlmMoeDsaForCausalLM",
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
         ]:
             # Set attention backend for DeepSeek
             if is_deepseek_dsa(hf_config):  # DeepSeek 3.2/GLM 5
@@ -4709,7 +4721,7 @@ class ServerArgs:
             "--kv-cache-dtype",
             type=str,
             default=ServerArgs.kv_cache_dtype,
-            choices=["auto", "fp8_e5m2", "fp8_e4m3", "bf16", "bfloat16", "fp4_e2m1"],
+            choices=["auto", "fp8_e5m2", "fp8_e4m3", "bf16", "bfloat16", "fp16", "f16", "fp4_e2m1"],
             help='Data type for kv cache storage. "auto" will use model data type. "bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and "fp8_e4m3" are supported for CUDA 11.8+. "fp4_e2m1" (only mxfp4) is supported for CUDA 12.8+ and PyTorch 2.8.0+',
         )
         parser.add_argument(

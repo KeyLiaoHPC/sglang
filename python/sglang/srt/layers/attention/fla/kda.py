@@ -27,6 +27,7 @@ from sglang.srt.layers.attention.fla.op import exp, log
 from sglang.srt.layers.attention.fla.utils import (
     check_shared_mem,
     is_intel,
+    is_tf32_supported,
 )
 
 if is_intel:
@@ -66,13 +67,13 @@ def fused_recurrent_kda_fwd(
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
-    BK, BV = next_power_of_2(K), min(next_power_of_2(V), 8)
+    BK, BV = next_power_of_2(K), min(next_power_of_2(V), 32)
     NK, NV = cdiv(K, BK), cdiv(V, BV)
     assert NK == 1, "NK > 1 is not supported yet"
     num_stages = 3
     num_warps = 1
 
-    o = q.new_empty(NK, *v.shape)
+    o = q.new_zeros(NK, *v.shape)
     if inplace_final_state:
         final_state = initial_state
     else:
@@ -1089,7 +1090,9 @@ def chunk_kda_fwd(
     )
     _H_pr = q.shape[-2]
     _B = q.shape[0]
-    _small_grid = _B * _NT_pr * _H_pr <= 256
+    # The fused intra kernel is too large for sm70 (no BF16 MMA, 96 KB SMEM)
+    # and its fully-OOB remainder tiles have faulted on V100.
+    _small_grid = is_tf32_supported and (_B * _NT_pr * _H_pr <= 256)
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
@@ -1116,13 +1119,14 @@ def chunk_kda_fwd(
     )
     del w, u, kg
 
+    o = torch.empty_like(v)
     o = chunk_gla_fwd_o_gk(
         q=q,
         v=v_new,
         g=g,
         A=Aqk,
         h=h,
-        o=v,
+        o=o,
         scale=scale,
         chunk_size=chunk_size,
         cu_seqlens=cu_seqlens,
@@ -1151,6 +1155,22 @@ def chunk_kda(
 ):
     if scale is None:
         scale = k.shape[-1] ** -0.5
+
+    # kda_gate_chunk_cumsum on sm70 writes a garbage decay (T=1 L2 ~300x small
+    # vs llama.cpp). Activate in FP32 here; the chunk path then only cumsums.
+    if A_log is not None:
+        from sglang.srt.layers.attention.fla.kda_torch import (
+            glm_kda_gate,
+            kimi_kda_gate,
+        )
+
+        if lower_bound is not None:
+            g = glm_kda_gate(g, A_log, dt_bias, float(lower_bound)).to(dtype=g.dtype)
+        else:
+            g = kimi_kda_gate(g, A_log, dt_bias).to(dtype=g.dtype)
+        A_log = None
+        dt_bias = None
+        lower_bound = None
 
     if use_qk_l2norm_in_kernel:
         q = l2norm_fwd(q.contiguous())

@@ -54,7 +54,14 @@ _xqa_e4m3_supported = False
 def _should_skip_triton_prefill(model_runner: "ModelRunner") -> bool:
     """Keep baseline decode lean while allocating metadata needed by spec verify."""
     uses_sm70_fp8_kv = model_runner.kv_cache_dtype == torch.float8_e4m3fn
-    return not (model_runner.spec_algorithm.is_speculative() or uses_sm70_fp8_kv)
+    uses_mla = getattr(model_runner, "use_mla_backend", False)
+    # Absorbed MLA (head_dim=512) cannot use the TileLang paged kernel and
+    # falls back to Triton extend, which needs qo_indptr.
+    return not (
+        model_runner.spec_algorithm.is_speculative()
+        or uses_sm70_fp8_kv
+        or uses_mla
+    )
 
 
 def _get_native_paged_attention_params(
@@ -808,7 +815,11 @@ class FlashAttnV100Backend(AttentionBackend):
             bidirectional_smallq=self._draft_bidirectional_smallq,
         )
         self.forward_metadata = md
-        if self._uses_sm70_fp8_kv and self._uses_native_linear_verify(mode):
+        # Decode leftover Triton metadata has qo_indptr=None. Absorbed MLA
+        # (head_dim>256) always falls back to Triton extend and needs it.
+        if not getattr(self._triton, "skip_prefill", True) or (
+            self._uses_sm70_fp8_kv and self._uses_native_linear_verify(mode)
+        ):
             self._triton.init_forward_metadata(forward_batch)
 
     # ------------------------------------------------------------------
@@ -1169,9 +1180,14 @@ class FlashAttnV100Backend(AttentionBackend):
                 and not self._uses_native_linear_verify(forward_batch.forward_mode)
             )
             or forward_batch.forward_mode.is_draft_extend(include_v2=True)
+            or layer.head_dim > 256
         ):
             # SM70 TileLang/ai-bond kernels require FP16 KV. Tree verification
-            # additionally needs Triton's custom mask.
+            # additionally needs Triton's custom mask. Absorbed MLA (dim=512)
+            # hits a TileLang LayoutInference conflict on the KV-union path.
+            triton_md = self._triton.forward_metadata
+            if triton_md is None or getattr(triton_md, "qo_indptr", None) is None:
+                self._triton.init_forward_metadata(forward_batch)
             return self._triton.forward_extend(
                 q,
                 k,
@@ -1494,7 +1510,9 @@ class FlashAttnV100Backend(AttentionBackend):
             block_size=self.page_size,
             softmax_scale=layer.scaling,
             causal=causal,
-            num_kv_heads=layer.tp_k_head_num,
+            # MLA / hybrid pools store one latent KV head; do not use
+            # layer.tp_k_head_num when it disagrees with the cache layout.
+            num_kv_heads=k_cache.shape[2],
         )
         if _use_tilelang:
             paged_kwargs.update(

@@ -101,15 +101,40 @@ def _hf_attr(config, name):
 
 
 def is_deepseek_dsa(config) -> bool:
-    return (
+    is_glm5 = (
         _hf_arch(config)
         in (
-            "DeepseekV3ForCausalLM",
-            "DeepseekV32ForCausalLM",
-            "DeepseekV3ForCausalLMNextN",
-            "MistralLarge3ForCausalLM",
-            "PixtralForConditionalGeneration",
-            "GlmMoeDsaForCausalLM",
+            "Glm5NextForConditionalGeneration",
+            "Glm5NextForConditionalGenerationNextN",
+        )
+        or _hf_attr(config, "model_type") in ("glm5_next", "glm5_next_text")
+    )
+    # SM70 has no FlashMLA/FA3/TRT-LLM DSA kernel. Default GLM-5.3-Flash
+    # to dense MLA (exact for seq_len <= index_topk). Set
+    # SGLANG_GLM53_DENSE_MLA=0 to take the sparse path once the sm70
+    # indexer is wired.
+    if is_glm5 and os.environ.get("SGLANG_GLM53_DENSE_MLA", "1") == "1":
+        try:
+            from sglang.srt.utils.common import get_device_sm
+
+            if get_device_sm() == 70:
+                return False
+        except Exception:
+            pass
+    return (
+        (
+            _hf_arch(config)
+            in (
+                "DeepseekV3ForCausalLM",
+                "DeepseekV32ForCausalLM",
+                "DeepseekV3ForCausalLMNextN",
+                "MistralLarge3ForCausalLM",
+                "PixtralForConditionalGeneration",
+                "GlmMoeDsaForCausalLM",
+                "Glm5NextForConditionalGeneration",
+                "Glm5NextForConditionalGenerationNextN",
+            )
+            or is_glm5
         )
         and _hf_attr(config, "index_topk") is not None
     )
@@ -457,6 +482,13 @@ class ModelConfig:
             self.hf_config.architectures[0] = "Glm4MoeForCausalLMNextN"
         if (
             is_draft_model
+            and self.hf_config.architectures[0] == "Glm5NextForConditionalGeneration"
+        ):
+            self.hf_config.architectures[0] = (
+                "Glm5NextForConditionalGenerationNextN"
+            )
+        if (
+            is_draft_model
             and self.hf_config.architectures[0] == "Glm4MoeLiteForCausalLM"
         ):
             self.hf_config.architectures[0] = "Glm4MoeLiteForCausalLMNextN"
@@ -663,6 +695,8 @@ class ModelConfig:
             or "Glm4MoeLiteForCausalLM" in self.hf_config.architectures
             or "Glm4MoeLiteForCausalLMNextN" in self.hf_config.architectures
             or "GlmMoeDsaForCausalLM" in self.hf_config.architectures
+            or "Glm5NextForConditionalGeneration" in self.hf_config.architectures
+            or "Glm5NextForConditionalGenerationNextN" in self.hf_config.architectures
             or "LongcatFlashForCausalLM" in self.hf_config.architectures
             or "LongcatFlashForCausalLMNextN" in self.hf_config.architectures
             or "DotsVLMForCausalLM" in self.hf_config.architectures
@@ -1591,6 +1625,7 @@ multimodal_model_archs = [
     "Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Glm5NextForConditionalGeneration",
     "InternS2PreviewForConditionalGeneration",
     "Qwen3ASRForConditionalGeneration",
     "Qwen3OmniMoeForConditionalGeneration",
