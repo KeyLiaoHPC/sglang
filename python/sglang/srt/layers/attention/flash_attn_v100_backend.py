@@ -958,6 +958,9 @@ class FlashAttnV100Backend(AttentionBackend):
                 and not self._uses_native_linear_verify(forward_mode)
             )
         ):
+            self._triton._replay_forward_batch = getattr(
+                self, "_replay_forward_batch", None
+            )
             return self._triton.init_forward_metadata_replay_cuda_graph(
                 bs,
                 req_pool_indices,

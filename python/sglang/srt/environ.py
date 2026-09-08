@@ -725,6 +725,15 @@ class Envs:
     # Default reasoning_effort for dsv4 chat encoder when request doesn't set it.
     # Accepts "", "max", "high" (empty string means unset); other values filtered to None.
     SGLANG_DSV4_REASONING_EFFORT = EnvStr("")
+    # GLM-5.3 chat: empty keeps serving_chat's default ("high").
+    SGLANG_GLM53_REASONING_EFFORT = EnvStr("")
+    # Cap /generate and OpenAI max_new_tokens when explicitly set (this serve: 32768).
+    SGLANG_GLM53_MAX_NEW_TOKENS = EnvInt(32768)
+    # Abort when two consecutive 32-grams in output_ids match. Off unless this serve sets it.
+    SGLANG_GLM53_NGRAM_BREAK = EnvBool(False)
+    # Serving-path MLA/KDA probes. Host sync is outside CUDA graphs, rank0 only.
+    SGLANG_GLM53_CACHE_CHECK = EnvBool(False)
+    SGLANG_GLM53_CACHE_CHECK_EVERY = EnvInt(64)
 
     # CUDA kernels
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)

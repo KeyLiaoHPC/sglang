@@ -54,6 +54,31 @@ def _activate_gate(
     return kimi_kda_gate(g, A_log, dt_bias).to(dtype=g.dtype)
 
 
+def _live_kda_cache_indices(
+    cache_indices: torch.Tensor, ssm_states: torch.Tensor
+) -> torch.Tensor:
+    """Return slot indices that CUDA-graph replay will keep refreshing.
+
+    Graph capture records ops on the *storage* of ``idx``. ``tensor.to(int64)``
+    from an int32 slot list allocates a new buffer; replay then keeps reading
+    the captured dummy slots and never writes the live request's KDA state.
+    GLM-5.3 MLA has ``qk_rope_head_dim=0``, so a frozen KDA slot is enough
+    to rewrite the same page and then lock into a short token loop.
+
+    Padding must use reserved slot 0 (mamba pool dummy), not ``-1``.
+    ``index_select(-1)`` writes the last allocatable slot, which can belong
+    to a real request.
+    """
+    if cache_indices.device != ssm_states.device:
+        cache_indices = cache_indices.to(device=ssm_states.device)
+    if cache_indices.dtype != torch.int64:
+        cache_indices = cache_indices.to(dtype=torch.int64)
+    # In-place so CUDA-graph replay keeps this storage. ``clamp()`` would
+    # allocate a new output and can freeze the captured dummy slots.
+    cache_indices.clamp_(min=0)
+    return cache_indices
+
+
 def _torch_kda_decode_with_cache(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -63,7 +88,7 @@ def _torch_kda_decode_with_cache(
     ssm_states: torch.Tensor,
     cache_indices: torch.Tensor,
 ) -> torch.Tensor:
-    idx = cache_indices.to(device=ssm_states.device, dtype=torch.int64)
+    idx = _live_kda_cache_indices(cache_indices, ssm_states)
     packed = ssm_states.index_select(0, idx)
     out, packed = llama_cpp_kda_decode_step(
         q,
@@ -74,7 +99,9 @@ def _torch_kda_decode_with_cache(
         initial_state=packed,
         use_qk_l2norm_in_kernel=True,
     )
-    ssm_states.index_copy_(0, idx, packed.to(dtype=ssm_states.dtype))
+    if packed.dtype != ssm_states.dtype:
+        packed = packed.to(dtype=ssm_states.dtype)
+    ssm_states.index_copy_(0, idx, packed.contiguous())
     return out
 
 
@@ -88,7 +115,7 @@ def _torch_kda_with_cache(
     cache_indices: torch.Tensor,
     query_start_loc: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    idx = cache_indices.to(device=ssm_states.device, dtype=torch.int64)
+    idx = _live_kda_cache_indices(cache_indices, ssm_states)
     packed = ssm_states.index_select(0, idx)
     out, packed = llama_cpp_kda_recurrent(
         q,
@@ -100,7 +127,9 @@ def _torch_kda_with_cache(
         use_qk_l2norm_in_kernel=True,
         cu_seqlens=query_start_loc,
     )
-    ssm_states.index_copy_(0, idx, packed.to(dtype=ssm_states.dtype))
+    if packed.dtype != ssm_states.dtype:
+        packed = packed.to(dtype=ssm_states.dtype)
+    ssm_states.index_copy_(0, idx, packed.contiguous())
     return out
 
 
@@ -127,6 +156,14 @@ class TritonKDAKernel(LinearAttnKernelBase):
         # token per sequence; use the graph-safe FP32 vectorized step.
         if not is_tf32_supported:
             g_act = _activate_gate(a, q, A_log, dt_bias, lower_bound)
+            mean_buf = kwargs.get("probe_gate_mean")
+            sat_buf = kwargs.get("probe_gate_sat")
+            if mean_buf is not None and sat_buf is not None:
+                from sglang.srt.layers.attention.glm53_cache_check import (
+                    write_kda_gate_probe,
+                )
+
+                write_kda_gate_probe(mean_buf, sat_buf, g_act)
             beta = torch.sigmoid(b.float()).to(dtype=q.dtype)
             return _torch_kda_decode_with_cache(
                 q,

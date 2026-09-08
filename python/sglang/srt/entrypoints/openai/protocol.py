@@ -58,6 +58,7 @@ try:
 except:
     StructuralTag = Any
 
+from sglang.srt.glm53_serve import apply_glm53_max_new_tokens
 from sglang.utils import convert_json_schema_to_str
 
 logger = logging.getLogger(__name__)
@@ -870,7 +871,9 @@ class ChatCompletionRequest(BaseModel):
 
         sampling_params = {
             "temperature": get_param("temperature"),
-            "max_new_tokens": self.max_completion_tokens or self.max_tokens,
+            "max_new_tokens": apply_glm53_max_new_tokens(
+                self.max_completion_tokens or self.max_tokens
+            ),
             "min_new_tokens": self.min_tokens,
             "stop": stop,
             "stop_token_ids": self.stop_token_ids,

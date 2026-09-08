@@ -365,6 +365,121 @@ class Glm45Detector(BaseReasoningFormatDetector):
         )
 
 
+class Glm53Detector(Glm45Detector):
+    """GLM-5.3 / GLM-5.3-Flash: thinking is always on, and the model may
+    open another ``<think>`` after ``</think>``. Fold every think block
+    into reasoning; only text outside those blocks is the reply.
+    """
+
+    def detect_and_parse(self, text: str) -> StreamingParseResult:
+        start = self.think_start_token
+        end = self.think_end_token
+        tool = self.tool_start_token
+        reasoning_parts: List[str] = []
+        content_parts: List[str] = []
+        i = 0
+        in_think = bool(self._in_reasoning or self.force_reasoning)
+        if text.startswith(start):
+            in_think = True
+            i = len(start)
+            while text.startswith(start, i):
+                i += len(start)
+
+        n = len(text)
+        while i < n:
+            if in_think:
+                end_at = text.find(end, i)
+                tool_at = text.find(tool, i) if tool else -1
+                if tool_at != -1 and (end_at == -1 or tool_at < end_at):
+                    reasoning_parts.append(text[i:tool_at])
+                    content_parts.append(text[tool_at:])
+                    break
+                if end_at == -1:
+                    reasoning_parts.append(text[i:])
+                    break
+                reasoning_parts.append(text[i:end_at])
+                i = end_at + len(end)
+                in_think = False
+            else:
+                start_at = text.find(start, i)
+                if start_at == -1:
+                    content_parts.append(text[i:])
+                    break
+                content_parts.append(text[i:start_at])
+                i = start_at + len(start)
+                in_think = True
+
+        return StreamingParseResult(
+            normal_text="".join(content_parts),
+            reasoning_text="".join(reasoning_parts),
+        )
+
+    def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
+        self._buffer += new_text
+        current_text = self._buffer
+        think_start_text = self.think_start_token + self.think_start_self_label
+
+        tokens_to_check = [think_start_text, self.think_end_token]
+        if self.tool_start_token:
+            tokens_to_check.append(self.tool_start_token)
+        if any(
+            token.startswith(current_text) and token != current_text
+            for token in tokens_to_check
+        ):
+            return StreamingParseResult()
+
+        if not self.stripped_think_start and think_start_text in current_text:
+            current_text = current_text.replace(think_start_text, "", 1)
+            self.stripped_think_start = True
+            self._in_reasoning = True
+
+        if self._in_reasoning and self.think_end_token in current_text:
+            end_idx = current_text.find(self.think_end_token)
+            reasoning_text = current_text[:end_idx]
+            rest = current_text[end_idx + len(self.think_end_token) :]
+            self._in_reasoning = False
+            self.stripped_think_start = False
+            if think_start_text in rest:
+                start_idx = rest.find(think_start_text)
+                normal_text = rest[:start_idx]
+                self._buffer = rest[start_idx + len(think_start_text) :]
+                self._in_reasoning = True
+                self.stripped_think_start = True
+                return StreamingParseResult(
+                    normal_text=normal_text, reasoning_text=reasoning_text
+                )
+            self._buffer = ""
+            return StreamingParseResult(
+                normal_text=rest, reasoning_text=reasoning_text
+            )
+
+        if self._in_reasoning:
+            if self.tool_start_token and self.tool_start_token in current_text:
+                tool_idx = current_text.find(self.tool_start_token)
+                reasoning_text = current_text[:tool_idx]
+                normal_text = current_text[tool_idx:]
+                self._buffer = ""
+                self._in_reasoning = False
+                return StreamingParseResult(
+                    normal_text=normal_text, reasoning_text=reasoning_text
+                )
+            if self.stream_reasoning:
+                self._buffer = ""
+                return StreamingParseResult(reasoning_text=current_text)
+            return StreamingParseResult()
+
+        if think_start_text in current_text:
+            start_idx = current_text.find(think_start_text)
+            normal_text = current_text[:start_idx]
+            self._buffer = current_text[start_idx + len(think_start_text) :]
+            self._in_reasoning = True
+            self.stripped_think_start = True
+            return StreamingParseResult(normal_text=normal_text)
+
+        self._buffer = ""
+        return StreamingParseResult(normal_text=current_text)
+
+
 class GptOssDetector(BaseReasoningFormatDetector):
     """
     Detector for T4-style reasoning format (GPT-OSS), using the HarmonyParser.
@@ -613,9 +728,9 @@ class ReasoningParser:
         "deepseek-v3": _DeepSeekV3Detector,
         "deepseek-v4": _DeepSeekV3Detector,
         "glm45": Glm45Detector,
-        "glm5": Glm45Detector,
-        "glm53": Glm45Detector,
-        "glm5_next": Glm45Detector,
+        "glm5": Glm53Detector,
+        "glm53": Glm53Detector,
+        "glm5_next": Glm53Detector,
         "hunyuan": HunyuanDetector,
         "gpt-oss": GptOssDetector,
         "kimi": KimiDetector,

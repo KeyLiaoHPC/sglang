@@ -2,6 +2,12 @@ from typing import Tuple, Union
 
 import torch
 
+from sglang.srt.layers.attention.glm53_cache_check import (
+    enabled as glm53_cache_check_enabled,
+    log_kda_probe,
+    should_log as glm53_cache_should_log,
+    write_kda_probe,
+)
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import (
@@ -134,6 +140,59 @@ class KDAAttnBackend(MambaAttnBackendBase):
         decode_backend = get_linear_attn_decode_backend()
         prefill_backend = get_linear_attn_prefill_backend()
         self.kernel_dispatcher = KDAKernelDispatcher(decode_backend, prefill_backend)
+        if glm53_cache_check_enabled():
+            self._probe_ssm = torch.zeros(1, device=self.device, dtype=torch.float32)
+            self._probe_conv = torch.zeros(1, device=self.device, dtype=torch.float32)
+            self._probe_gate = torch.zeros(1, device=self.device, dtype=torch.float32)
+            self._probe_sat = torch.zeros(1, device=self.device, dtype=torch.float32)
+        else:
+            self._probe_ssm = None
+            self._probe_conv = None
+            self._probe_gate = None
+            self._probe_sat = None
+
+    def _log_kda_probe(self, seq_lens=None):
+        if not glm53_cache_should_log():
+            return
+        seq_len = None
+        if seq_lens is not None and seq_lens.numel() > 0:
+            seq_len = int(seq_lens[0].item())
+        log_kda_probe(
+            self._probe_ssm,
+            self._probe_conv,
+            seq_len,
+            gate_mean=self._probe_gate,
+            gate_sat=self._probe_sat,
+        )
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata(forward_batch)
+        if forward_batch.forward_mode.is_decode_or_idle():
+            self._log_kda_probe(forward_batch.seq_lens)
+
+    def init_forward_metadata_replay_cuda_graph(
+        self,
+        bs: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        seq_lens_sum: int,
+        encoder_lens,
+        forward_mode,
+        spec_info,
+        seq_lens_cpu,
+    ):
+        super().init_forward_metadata_replay_cuda_graph(
+            bs,
+            req_pool_indices,
+            seq_lens,
+            seq_lens_sum,
+            encoder_lens,
+            forward_mode,
+            spec_info,
+            seq_lens_cpu,
+        )
+        if forward_mode.is_decode_or_idle():
+            self._log_kda_probe(seq_lens)
 
     def forward_decode(
         self,
@@ -162,7 +221,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
 
-        return self.kernel_dispatcher.decode(
+        probe_kw = {}
+        if self._probe_gate is not None and int(layer.layer_id) == 0:
+            probe_kw["probe_gate_mean"] = self._probe_gate
+            probe_kw["probe_gate_sat"] = self._probe_sat
+        out = self.kernel_dispatcher.decode(
             q=q,
             k=k,
             v=v,
@@ -174,7 +237,17 @@ class KDAAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=query_start_loc,
             lower_bound=getattr(layer, "lower_bound", None),
+            **probe_kw,
         )
+        if self._probe_ssm is not None and int(layer.layer_id) == 0:
+            write_kda_probe(
+                self._probe_ssm,
+                self._probe_conv,
+                ssm_states,
+                conv_states,
+                cache_indices,
+            )
+        return out
 
     def forward_extend(
         self,
@@ -257,5 +330,30 @@ class KDAAttnBackend(MambaAttnBackendBase):
             dt_bias=layer.dt_bias,
             lower_bound=getattr(layer, "lower_bound", None),
         )
+        if (
+            glm53_cache_check_enabled()
+            and int(layer.layer_id) == 0
+            and cache_indices.numel() > 0
+        ):
+            idx = cache_indices.reshape(-1)[:1].to(dtype=torch.int64).clamp(min=0)
+            his = bool(has_initial_state.reshape(-1)[0].item())
+            prefix = (
+                int(forward_batch.extend_prefix_lens.reshape(-1)[0].item())
+                if forward_batch.extend_prefix_lens is not None
+                and forward_batch.extend_prefix_lens.numel()
+                else 0
+            )
+            qlen = int(q.shape[1]) if q.dim() >= 2 else int(q.shape[0])
+            rank0_log(
+                "KDA extend chunk has_initial_state=%s prefix=%s qlen=%s "
+                "ssm=%s conv=%s"
+                % (
+                    his,
+                    prefix,
+                    qlen,
+                    float(ssm_states.index_select(0, idx).float().abs().mean().item()),
+                    float(conv_states.index_select(0, idx).float().abs().mean().item()),
+                )
+            )
 
         return core_attn_out

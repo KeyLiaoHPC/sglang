@@ -1266,6 +1266,18 @@ class Req(ReqDllmMixin):
 
         return False
 
+    def _glm53_32gram_repeat(self) -> bool:
+        """True if the latest 32-gram already appeared in the last 64 output tokens.
+
+        p=32 is two consecutive identical 32-grams. Smaller p catches cycles
+        whose period does not divide 32, such as the 18-gram phrase inject.
+        """
+        ids = self.output_ids
+        if len(ids) < 64:
+            return False
+        last32 = ids[-32:]
+        return any(ids[-32 - p : -p] == last32 for p in range(1, 33))
+
     def update_finish_state(self, new_accepted_len: int = 1):
         if self.finished():
             return
@@ -1280,6 +1292,10 @@ class Req(ReqDllmMixin):
                 length=self.sampling_params.max_new_tokens
             )
             self.finished_len = self.sampling_params.max_new_tokens
+            return
+
+        if envs.SGLANG_GLM53_NGRAM_BREAK.get() and self._glm53_32gram_repeat():
+            self.finished_reason = FINISH_ABORT(message="32-gram repeat")
             return
 
         if self.grammar is not None:

@@ -103,16 +103,23 @@ def mamba2_state_dtype(config=None) -> Mamba2StateDType:
         else:
             ssm_dtype = dtype_map[env_ssm_dtype]
 
-    # SM70 has no native BF16 execution. ModelRunner therefore forces model
-    # compute to FP16 by default, and the recurrent cache must follow it:
-    # assigning FP16 GDN convolution states into a BF16 cache is an error.
+    # SM70 has no native BF16. Conv windows are written in the compute
+    # dtype, so a BF16 conv cache cannot accept FP16 updates. The temporal
+    # KDA/SSM state is an integrator: forcing it to FP16 quantizes every
+    # decode step and extra space/indent tokens grow after ~1k tokens.
     if (
         torch.cuda.is_available()
         and torch.cuda.get_device_capability()[0] < 8
         and os.environ.get("SGLANG_SM70_FORCE_FP16", "1") != "0"
     ):
         conv_dtype = torch.float16
-        ssm_dtype = torch.float16
+        if ssm_dtype == torch.bfloat16:
+            ssm_dtype = torch.float32
+        logger.info(
+            "SM70 linear-attn cache dtypes: conv=%s temporal=%s",
+            conv_dtype,
+            ssm_dtype,
+        )
 
     logger.debug(f"Mamba2 state dtype: conv_dtype={conv_dtype}, ssm_dtype={ssm_dtype}")
 

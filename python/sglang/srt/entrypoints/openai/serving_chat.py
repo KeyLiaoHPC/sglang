@@ -805,8 +805,11 @@ class OpenAIServingChat(OpenAIServingBase):
             )
             archs = getattr(hf_archs, "architectures", None) or []
             if any("Glm5Next" in str(a) for a in archs):
-                extra_template_kwargs.setdefault("reasoning_effort", "max")
-                extra_template_kwargs.setdefault("clear_thinking", False)
+                # This service defaults to high. Request-provided effort is kept.
+                effort = envs.SGLANG_GLM53_REASONING_EFFORT.get() or "high"
+                extra_template_kwargs.setdefault("reasoning_effort", effort)
+                # Official chat guidance: pass clear_thinking=true.
+                extra_template_kwargs.setdefault("clear_thinking", True)
 
             # Split apply_chat_template(tokenize=True) into render + encode so we
             # can skip add_special_tokens=False on tokenizers that don't auto-add

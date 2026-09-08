@@ -7,6 +7,7 @@ from sglang.srt.parser.reasoning_parser import (
     DeepSeekR1Detector,
     Gemma4Detector,
     Glm45Detector,
+    Glm53Detector,
     HunyuanDetector,
     KimiDetector,
     KimiK2Detector,
@@ -520,6 +521,45 @@ class TestGlm45Detector(CustomTestCase):
         self.assertEqual(result.normal_text, "<tool_call>tool call")
 
 
+class TestGlm53Detector(CustomTestCase):
+    """Second <think> after </think> must go back to reasoning, not content."""
+
+    def setUp(self):
+        self.detector = Glm53Detector()
+
+    def test_multiple_think_blocks(self):
+        text = (
+            "<think>draft html</think>```html\n<code/>\n```\n"
+            "<think>wait, fix the collision</think>final"
+        )
+        result = self.detector.detect_and_parse(text)
+        self.assertEqual(result.reasoning_text, "draft htmlwait, fix the collision")
+        self.assertEqual(result.normal_text, "```html\n<code/>\n```\nfinal")
+
+    def test_parser_glm53_uses_glm53_detector(self):
+        parser = ReasoningParser("glm53")
+        self.assertIsInstance(parser.detector, Glm53Detector)
+        reasoning, normal = parser.parse_non_stream(
+            "<think>plan</think>answer<think>more plan</think>done"
+        )
+        self.assertEqual(reasoning, "planmore plan")
+        self.assertEqual(normal, "answerdone")
+
+    def test_streaming_reenters_think(self):
+        self.detector.parse_streaming_increment("<think>")
+        self.detector.parse_streaming_increment("first")
+        mid = self.detector.parse_streaming_increment("</think>```html")
+        self.assertEqual(mid.reasoning_text, "first")
+        self.assertEqual(mid.normal_text, "```html")
+        self.assertFalse(self.detector._in_reasoning)
+        again = self.detector.parse_streaming_increment("<think>second")
+        self.assertEqual(again.normal_text, "")
+        self.assertTrue(self.detector._in_reasoning)
+        tail = self.detector.parse_streaming_increment("</think>ok")
+        self.assertEqual(tail.reasoning_text, "second")
+        self.assertEqual(tail.normal_text, "ok")
+
+
 class TestHunyuanDetector(CustomTestCase):
     """Test cases for Hunyuan detector with tool interruption support."""
 
@@ -833,6 +873,9 @@ class TestReasoningParser(CustomTestCase):
 
         parser = ReasoningParser("glm45")
         self.assertIsInstance(parser.detector, Glm45Detector)
+
+        parser = ReasoningParser("glm53")
+        self.assertIsInstance(parser.detector, Glm53Detector)
 
         parser = ReasoningParser("hunyuan")
         self.assertIsInstance(parser.detector, HunyuanDetector)

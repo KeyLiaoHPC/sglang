@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Dict, List, Literal, Optional,
 import torch
 from pydantic import PlainValidator
 
+from sglang.srt.glm53_serve import apply_glm53_max_new_tokens
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.schedule_batch import BaseFinishReason, Modality
@@ -310,6 +311,7 @@ class GenerateReqInput(BaseReq):
         else:
             self._normalize_batch_inputs()
 
+        self._apply_glm53_max_new_tokens()
         self._validate_rid_uniqueness()
 
     def _validate_inputs(self):
@@ -512,6 +514,21 @@ class GenerateReqInput(BaseReq):
             self.sampling_params = [self.sampling_params] * num
         else:  # Already a list
             self.sampling_params = self.sampling_params * self.parallel_sample_num
+
+    def _apply_glm53_max_new_tokens(self):
+        """Cap / default max_new_tokens for the GLM-5.3 local serve."""
+        params = self.sampling_params
+        if params is None:
+            return
+        if isinstance(params, dict):
+            params["max_new_tokens"] = apply_glm53_max_new_tokens(
+                params.get("max_new_tokens")
+            )
+            return
+        for item in params:
+            item["max_new_tokens"] = apply_glm53_max_new_tokens(
+                item.get("max_new_tokens")
+            )
 
     def _normalize_rid(self, num):
         """Normalize request IDs for batch processing."""

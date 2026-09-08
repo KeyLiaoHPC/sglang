@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+from sglang.srt.layers.attention.glm53_cache_check import on_decode_metadata
 from sglang.srt.layers.attention.mamba.causal_conv1d_triton import PAD_SLOT_ID
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
@@ -193,7 +194,8 @@ class MambaAttnBackendBase(AttentionBackend):
 
         mamba_cache_indices = self.req_to_token_pool.get_mamba_indices(
             forward_batch.req_pool_indices
-        )
+        ).to(dtype=torch.int64)
+        mamba_cache_indices.clamp_(min=0)
 
         if forward_batch.forward_mode.is_decode_or_idle():
             query_start_loc = torch.arange(
@@ -459,10 +461,12 @@ class MambaAttnBackendBase(AttentionBackend):
         ), f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
         draft_token_num = max_num_tokens // max_bs
         for i in range(max_bs):
+            # int64 so sm70 KDA decode can use this buffer as-is inside the
+            # CUDA graph (no int32→int64 cast that freezes on replay).
+            # Fill with reserved slot 0, not PAD_SLOT_ID (-1): index_select(-1)
+            # writes the last mamba slot, which can be a live request.
             self.state_indices_list.append(
-                torch.full(
-                    (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
-                )
+                torch.zeros((i + 1,), dtype=torch.int64, device=self.device)
             )
             self.query_start_loc_list.append(
                 torch.zeros((i + 2,), dtype=torch.int32, device=self.device)
@@ -499,9 +503,7 @@ class MambaAttnBackendBase(AttentionBackend):
         ), f"max_num_tokens={max_num_tokens} must be divisible by max_bs={max_bs}"
         for i in range(max_bs):
             self.state_indices_list.append(
-                torch.full(
-                    (i + 1,), self.pad_slot_id, dtype=torch.int32, device=self.device
-                )
+                torch.zeros((i + 1,), dtype=torch.int64, device=self.device)
             )
             self.query_start_loc_list.append(
                 torch.empty((i + 2,), dtype=torch.int32, device=self.device)
@@ -528,7 +530,9 @@ class MambaAttnBackendBase(AttentionBackend):
         else:
             raise ValueError(f"Invalid forward mode: {forward_mode=}")
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        dest = self.state_indices_list[bs - 1]
+        dest[: len(mamba_indices)].copy_(mamba_indices)
+        dest.clamp_(min=0)
 
         # If topk > 1, we need to use retrieve_next_token and retrieve_next_sibling to handle the eagle tree custom attention mask
         if forward_mode.is_target_verify() and self.topk > 1:
@@ -565,8 +569,12 @@ class MambaAttnBackendBase(AttentionBackend):
         # Make sure forward metadata is correctly handled for padding reqs
         req_pool_indices[bs - num_padding :] = 0
         mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
-        mamba_indices[bs - num_padding :] = -1
-        self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        # Slot 0 is the mamba dummy row. Do not use -1: torch KDA
+        # index_select(-1) aliases the last live slot.
+        mamba_indices[bs - num_padding :] = 0
+        dest = self.state_indices_list[bs - 1]
+        dest[: len(mamba_indices)].copy_(mamba_indices)
+        dest.clamp_(min=0)
         if forward_mode.is_decode_or_idle():
             if num_padding == 0:
                 self.query_start_loc_list[bs - 1].copy_(
@@ -866,6 +874,8 @@ class HybridLinearAttnBackend(AttentionBackend):
         return self.attn_backend_list
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        if forward_batch.forward_mode.is_decode_or_idle():
+            on_decode_metadata()
         for attn_backend in self._backends_for_forward_mode(forward_batch.forward_mode):
             attn_backend.init_forward_metadata(forward_batch)
 
@@ -937,6 +947,8 @@ class HybridLinearAttnBackend(AttentionBackend):
         spec_info: Optional[SpecInput],
         seq_lens_cpu: Optional[torch.Tensor],
     ):
+        if forward_mode.is_decode_or_idle():
+            on_decode_metadata()
         replay_fb = getattr(self, "_replay_forward_batch", None)
         for attn_backend in self._backends_for_forward_mode(forward_mode):
             attn_backend._replay_forward_batch = replay_fb

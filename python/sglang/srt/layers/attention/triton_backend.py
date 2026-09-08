@@ -12,6 +12,13 @@ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 import logging
 
 logger = logging.getLogger(__name__)
+from sglang.srt.layers.attention.glm53_cache_check import (
+    check_mla_last_slot,
+    enabled as glm53_cache_check_enabled,
+    log_mla_mass_probe,
+    should_log as glm53_cache_should_log,
+    write_mla_mass_probe,
+)
 from sglang.srt.layers.attention.utils import create_flashinfer_kv_indices_triton
 
 
@@ -304,6 +311,45 @@ class TritonAttnBackend(AttentionBackend):
         self.forward_metadata: ForwardMetadata = None
 
         self.cuda_graph_custom_mask = None
+
+        self._probe_q = None
+        self._probe_k_tail = None
+        self._probe_k_early = None
+        self._mla_mass_layer = None
+        if glm53_cache_check_enabled() and self.use_mla:
+            hf = getattr(model_runner.model_config, "hf_text_config", None) or getattr(
+                model_runner.model_config, "hf_config", None
+            )
+            n_layers = int(getattr(hf, "num_hidden_layers", 0) or 0)
+            mass_layer = 0
+            if hf is not None and hasattr(hf, "is_kda_layer") and n_layers:
+                for i in range(n_layers):
+                    if not hf.is_kda_layer(i):
+                        mass_layer = i
+                        break
+            self._mla_mass_layer = mass_layer
+            d = 512
+            try:
+                d = int(self.token_to_kv_pool.get_key_buffer(mass_layer).shape[-1])
+            except Exception:
+                pass
+            self._probe_q = torch.zeros(d, device=self.device, dtype=torch.float32)
+            self._probe_k_tail = torch.zeros(
+                32, d, device=self.device, dtype=torch.float32
+            )
+            self._probe_k_early = torch.zeros(
+                32, d, device=self.device, dtype=torch.float32
+            )
+
+    def _log_mla_mass(self, kv_indptr):
+        if not glm53_cache_should_log():
+            return
+        seq_len = None
+        if kv_indptr is not None and kv_indptr.numel() >= 2:
+            seq_len = int(kv_indptr[1].item())
+        log_mla_mass_probe(
+            self._probe_q, self._probe_k_tail, self._probe_k_early, seq_len
+        )
 
     def get_num_kv_splits(
         self,
@@ -599,6 +645,10 @@ class TritonAttnBackend(AttentionBackend):
             )
             num_kv_splits = torch.empty((bs,), dtype=torch.int32, device=self.device)
             self.get_num_kv_splits(num_kv_splits, forward_batch.seq_lens)
+            check_mla_last_slot(
+                kv_indices, kv_indptr, getattr(forward_batch, "out_cache_loc", None)
+            )
+            self._log_mla_mass(kv_indptr)
 
             qo_indptr = None
             custom_mask = None
@@ -979,6 +1029,13 @@ class TritonAttnBackend(AttentionBackend):
                 bs, seq_lens, req_pool_indices
             )
             self.get_num_kv_splits(self.cuda_graph_num_kv_splits[:bs], seq_lens[:bs])
+            replay_fb = getattr(self, "_replay_forward_batch", None)
+            check_mla_last_slot(
+                self.cuda_graph_kv_indices,
+                self.kv_indptr,
+                None if replay_fb is None else getattr(replay_fb, "out_cache_loc", None),
+            )
+            self._log_mla_mass(self.kv_indptr)
             if window_kv_lens is not None:
                 self.get_num_kv_splits(
                     self.cuda_graph_window_num_kv_splits[:bs], window_kv_lens[:bs]
@@ -1372,6 +1429,22 @@ class TritonAttnBackend(AttentionBackend):
             has_mla=self.use_mla,
             use_pdl=self.use_pdl,
         )
+        if (
+            self._probe_q is not None
+            and self._mla_mass_layer is not None
+            and int(layer.layer_id) == int(self._mla_mass_layer)
+        ):
+            write_mla_mass_probe(
+                self._probe_q,
+                self._probe_k_tail,
+                self._probe_k_early,
+                q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+                _flatten_paged_kv_cache(
+                    self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+                ),
+                kv_indices,
+                kv_indptr,
+            )
         return o
 
 
